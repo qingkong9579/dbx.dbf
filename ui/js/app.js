@@ -342,9 +342,10 @@
     dirty: false,
     readonly: false,
     sample: "",
+    indexFiles: [],
     memo: { reader: null, kind: "", name: "", buffer: null, cache: new Map() },
     notes: {},
-    prefs: { locale: "", density: "normal", pageSize: 500, showDeleted: false, detail: true, sidebar: true, appearance: "auto", connTable: {}, encodings: {} },
+    prefs: { locale: "", density: "normal", pageSize: 500, showDeleted: false, detail: true, sidebar: true, appearance: "auto", connTable: {}, encodings: {}, searchCase: false, searchWhole: false, fontSize: 0 },
     view: { hidden: new Set(), widths: {}, sort: { col: -1, dir: 0 }, filter: "", page: 0 },
     sel: { row: -1, col: 0 },
     search: { term: "", field: -1, hits: [], at: -1 },
@@ -387,6 +388,7 @@
     ui.searchField = $("#searchField");
     ui.searchInput = $("#searchInput");
     ui.searchHits = $("#searchHits");
+    ui.searchOptsBtn = $("#searchOptsBtn");
     ui.filterInput = $("#filterInput");
     ui.filterClear = $("#filterClear");
     ui.showDeleted = $("#showDeleted");
@@ -808,6 +810,9 @@
       ["info.layout", h.layoutValid ? T("info.layoutOk") : T("info.layoutBad")],
       ["info.dictCoverage", described + " / " + h.fields.length],
       ["info.size", state.buf ? fmtBytes(state.buf.length) : "—"],
+      ...(state.indexFiles && state.indexFiles.length
+        ? [["info.indexes", state.indexFiles.map((f) => f.name + " (" + f.kind + ")").join("、")]]
+        : []),
       ["info.family", fam ? fam.label : T("common.none")],
       ["info.spec", fam ? fam.spec : "—"],
       ["info.path", state.source ? state.source.path || state.source.name : "—"],
@@ -1173,10 +1178,12 @@
     try {
       const dbfs = [];
       const memos = [];
+      const idxs = [];
       for (const s of sources) {
         const ext = extOf(s.name);
         if (ext === "dbf") dbfs.push(s);
         else if (ext === "dbt" || ext === "fpt") memos.push(s);
+        else if (ext === "ndx" || ext === "mdx" || ext === "cdx") idxs.push(s);
       }
       if (!dbfs.length) {
         if (memos.length && state.header && state.header.hasMemo) {
@@ -1202,6 +1209,12 @@
         const match = memos.find((m) => stemOf(m.name) === stem) || memos[0];
         if (match) await attachMemo(match);
       }
+      state.indexFiles = idxs.map((s) => ({
+        name: s.name,
+        kind: extOf(s.name).toUpperCase(),
+        size: s.size || 0,
+        stem: stemOf(s.name),
+      }));
       state.files = dbfs.slice(1).map((s) => s.name);
       toast(T("msg.opened", { name: baseName(target.name) }), "ok");
     } catch (err) {
@@ -1259,6 +1272,7 @@
     state.dirty = false;
     state.readonly = false;
     state.sample = "";
+    state.indexFiles = [];
     state.memo = { reader: null, kind: "", name: "", buffer: null, cache: new Map() };
     state.issues = [];
     state.notes = (state.prefs.notes && state.prefs.notes[stemOf(src.name)]) || {};
@@ -1455,6 +1469,7 @@
         state.source = Object.assign({}, state.source, { size: out.bytes.length });
         const backup = res && res.backup ? baseName(res.backup) : "";
         toast(backup ? T("msg.saveBackup", { name, backup }) : T("msg.saveOk", { name }), "ok");
+        warnStaleIndexes();
         renderChrome();
         return;
       }
@@ -1462,6 +1477,7 @@
       if (ok) {
         state.dirty = false;
         toast(T("msg.saveOk", { name }), "ok");
+        warnStaleIndexes();
         if (asName && state.source) {
           state.source = Object.assign({}, state.source, { name, path: name });
         }
@@ -1696,19 +1712,32 @@
       return;
     }
     const fieldIdx = Number(ui.searchField.value);
+    const hits = findMatches(term, fieldIdx);
+    state.search = { term, field: fieldIdx, hits, at: hits.length ? 0 : -1 };
+    ui.searchHits.textContent = hits.length ? T("search.hits", { n: hits.length }) : T("search.noHit");
+    if (hits.length) focusHit(0);
+  }
+
+  /** Shared matcher used by the toolbar search and the cross-field finder. */
+  function findMatches(term, fieldIdx) {
+    const raw = String(term == null ? "" : term);
+    if (!raw) return [];
+    const cases = !!state.prefs.searchCase;
+    const whole = !!state.prefs.searchWhole;
+    const needle = cases ? raw : raw.toLowerCase();
     const hits = [];
-    const needle = term.toLowerCase();
     for (let i = 0; i < state.rows.length; i += 1) {
       const row = state.rows[i];
       if (row.del && !state.prefs.showDeleted) continue;
       const cols = fieldIdx >= 0 ? [fieldIdx] : row.v.map((_, k) => k);
       for (const c of cols) {
-        if (String(row.v[c] || "").toLowerCase().indexOf(needle) >= 0) hits.push({ row: i, col: c });
+        let text = String(row.v[c] == null ? "" : row.v[c]);
+        if (!cases) text = text.toLowerCase();
+        const hit = whole ? text === needle : text.indexOf(needle) >= 0;
+        if (hit) hits.push({ row: i, col: c });
       }
     }
-    state.search = { term, field: fieldIdx, hits, at: hits.length ? 0 : -1 };
-    ui.searchHits.textContent = hits.length ? T("search.hits", { n: hits.length }) : T("search.noHit");
-    if (hits.length) focusHit(0);
+    return hits;
   }
 
   function focusHit(i) {
@@ -1725,6 +1754,43 @@
       return;
     }
     focusHit((state.search.at + 1) % state.search.hits.length);
+  }
+
+  /** Warn once per save when the table ships with sibling index files we cannot update. */
+  function warnStaleIndexes() {
+    const idx = state.indexFiles || [];
+    if (!idx.length) return;
+    toast(T("msg.indexStale", { name: idx.map((f) => f.name).join("、") }), "warn");
+  }
+
+  /** Flip one of the toolbar search options and refresh the current hit list. */
+  function toggleSearchOption(key) {
+    state.prefs[key] = !state.prefs[key];
+    savePrefsDebounced();
+    ui.searchOptsBtn.classList.toggle("is-on", !!(state.prefs.searchCase || state.prefs.searchWhole));
+    if (state.rows.length && ui.searchInput.value.trim()) runSearch();
+    renderStatus();
+  }
+
+  const FONT_MIN = 11;
+  const FONT_MAX = 20;
+
+  /** Grid/base font size, 0 means "follow the host theme". */
+  function applyFont() {
+    const size = Number(state.prefs.fontSize) || 0;
+    const root = document.documentElement;
+    if (size) root.style.setProperty("--app-font", size + "px");
+    else root.style.removeProperty("--app-font");
+    renderChrome();
+  }
+
+  function stepFont(delta) {
+    const base = Number(state.prefs.fontSize) || 13;
+    const next = Math.max(FONT_MIN, Math.min(FONT_MAX, base + delta));
+    state.prefs.fontSize = next === 13 ? 0 : next;
+    savePrefsDebounced();
+    applyFont();
+    toast(T("view.font", { n: next }), "info", 1200);
   }
 
   /* ------------------------------------------------------------- menu/modal */
@@ -1774,6 +1840,11 @@
     $$("[aria-expanded='true']").forEach((n) => n.setAttribute("aria-expanded", "false"));
   }
 
+  function closeModal() {
+    ui.modalRoot.hidden = true;
+    ui.modalRoot.replaceChildren();
+  }
+
   function modal(cfg) {
     const root = ui.modalRoot;
     root.hidden = false;
@@ -1803,8 +1874,7 @@
     }
     root.appendChild(box);
     const close = () => {
-      root.hidden = true;
-      root.replaceChildren();
+      closeModal();
       if (cfg.onClose) cfg.onClose();
     };
     root.onmousedown = (ev) => {
@@ -1959,6 +2029,22 @@
       renderGrid();
       renderStatus();
     });
+    ui.searchOptsBtn.addEventListener("click", (ev) => {
+      openMenu(ev.currentTarget, [
+        {
+          text: T("search.case"),
+          checked: state.prefs.searchCase,
+          onClick: () => toggleSearchOption("searchCase"),
+        },
+        {
+          text: T("search.whole"),
+          checked: state.prefs.searchWhole,
+          onClick: () => toggleSearchOption("searchWhole"),
+        },
+        { sep: true },
+        { text: T("search.word") + "…", icon: "search", onClick: () => App.wordSearchDialog && App.wordSearchDialog() },
+      ]);
+    });
     ui.searchInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -2009,6 +2095,11 @@
         { text: T("col.fit"), onClick: fitColumns },
         { text: T("view.density") + (state.prefs.density === "compact" ? " ✓" : ""), onClick: () => toggleDensity() },
         { sep: true },
+        { label: T("view.font", { n: Number(state.prefs.fontSize) || 13 }) },
+        { text: T("view.fontBigger") + "  +", onClick: () => stepFont(1) },
+        { text: T("view.fontSmaller") + "  -", onClick: () => stepFont(-1) },
+        { text: T("col.reset"), onClick: () => { state.prefs.fontSize = 0; savePrefsDebounced(); applyFont(); } },
+        { sep: true },
         { label: T("dict.menu") },
         { text: T("dict.export") + "…", icon: "export", onClick: () => exportColumnDict() },
         { text: T("dict.import") + "…", icon: "import", onClick: () => importColumnDict() },
@@ -2040,6 +2131,17 @@
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
         ev.preventDefault();
         saveTable(ev.shiftKey);
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && (ev.key === "+" || ev.key === "=" || ev.key === "-" || ev.key === "0")) {
+        ev.preventDefault();
+        if (ev.key === "0") { state.prefs.fontSize = 0; savePrefsDebounced(); applyFont(); return; }
+        stepFont(ev.key === "-" ? -1 : 1);
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "f") {
+        ev.preventDefault();
+        App.wordSearchDialog();
         return;
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f") {
@@ -2698,6 +2800,7 @@
 
     await Host.init();
     applyHostTheme();
+    applyFont();
     wire();
     renderAll();
     await bindConnectionContext();
@@ -2765,6 +2868,9 @@
     renderChrome,
     renderStatus,
     selectCell,
+    findMatches,
+    revealRow,
+    closeModal,
     tableOf,
     visibleFields,
     viewIndices,

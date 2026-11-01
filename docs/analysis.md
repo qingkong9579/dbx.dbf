@@ -12,9 +12,9 @@
 | 《IS124 上海证券交易所市场数据文件交换接口规格说明书 3.60》 | PDF，185 页 | 只覆盖 `.txt`/`.xml` 交换文件与 `ghXXXXX.dbf`，**不含** S68/req 的字段定义 |
 | [EasyDBF](https://github.com/buerxixi/EasyDBF) | Java 库源码 | 读写 dBase III / DBF 2.5 / FoxPro 2.5，默认 GBK，"完美支持中登格式 D-COM / PROP" |
 
-### 1.1 为什么没有用 REA 的语义分析
+### 1.1 REA 语义分析（已打通）
 
-REA CLI（`rea-agents@6.5.0`）的 `analyze` / `decompile` / `function` 子命令依赖可用的反汇编后端，实测：
+REA CLI（`rea-agents@6.5.0`）的 `analyze` / `decompile` / `function` 依赖反汇编后端。首次运行时后端缺失：
 
 ```json
 {"error":"Analysis failed","code":"provider_unavailable",
@@ -24,7 +24,34 @@ REA CLI（`rea-agents@6.5.0`）的 `analyze` / `decompile` / `function` 子命�
   {"provider_id":"hopper","code":"unsupported_host"}]}
 ```
 
-本机只有 JDK 17，而 Ghidra 12.1.4 需要 JDK 21；IDA/Hopper 不可用，因此 REA 的代码级反编译路径阻塞。**改用 REA 的静态工件取证思路**：把 exe 当作可解析的发布产物，从 PE 结构、资源表、导入表、DFM 资源中恢复证据。这条路径对该样本极其有效，因为 Delphi 把全部窗体以二进制 DFM（`TPF0`）形式放在 `#10 RCDATA` 资源里，控件的 `Caption`/`Text`/`Hint` 都是明文字符串。
+补齐后端后可正常分析，步骤可复现：
+
+1. 解压 Ghidra 12.1.4（`application.java.min=21`）与 Temurin JDK 21；
+2. 导出 `GHIDRA_INSTALL_DIR`、`JAVA_HOME`，并在 Ghidra 的 `support/launch.properties` 写 `JAVA_HOME_OVERRIDE=<jdk21>`（启动器不读环境变量时的兜底）；
+3. 把 `TEMP`/`TMP` 指到可写目录（受限环境里 Ghidra 建 `%TEMP%\ghidra` 会失败）；
+4. `npx -y rea-agents@6.5.0 analyze --input DBFPlus.exe`。
+
+结果：`{provider: ghidra 12.1.4, image_base: 0x400000, segments: 9, procedure_count: 8581, string_count: 5874}`。同一批证据也可由静态资源取证独立复现——Delphi 把全部窗体以二进制 DFM（`TPF0`）放在 `#10 RCDATA` 资源里，控件的 `Caption`/`Text`/`Hint` 都是明文字符串。两种方式互为印证。
+
+#### 1.1.1 索引与检索证据（0.3.7 采纳）
+
+字符串与 RTTI 类名给出该工具的索引能力边界：
+
+- 索引类：`TIndexFile` / `TIndexPage` / `TIndexTag` / `TNdxPage` / `TMdxPage` / `TMdx4Tag` / `TMdx7Tag` / `TDbfIndexDef` / `TDbfIndexParser`；扩展名 `.NDX` / `.MDX` / `.CDX`；
+- 错误文本：`Cannot open index: "%s".`、`Index "%s" does not exist.`、`Can not create index: too many indexes in file.`、`Invalid index type: can only be string or float.`、`Index result for "%s" too long, >100 characters (%d).`、`Error while writing occurred; indexes probably corrupted. (Disk full?)`；
+- 索引键仅支持字符串/浮点，表达式长度 ≤100 字符；写表后索引可能失效。
+
+窗体层面：`TfrmCreateIndex`（Index Name / Table Name / Field Name / Ascending|Descending / Primary / Unique / Case Insensitive）、`TfrmIndexes`（Count + Refresh）、`TfrmSearch`（Field / Value + **Case Insensitve** + **Partial Search**）、`TfrmWordSearch`（Results Count / String Field / Field Words / Search Results / Options）。
+
+据此补齐的能力（0.3.7）：
+
+| 证据 | 采纳方式 |
+| --- | --- |
+| Case Insensitive / Partial Search | 搜索「区分大小写」「整格匹配」开关（作用于工具栏搜索与全文搜索） |
+| TfrmWordSearch | 「全文搜索」对话框：跨全部字段扫描，列出 行号 · 字段 · 中文名 · 值，点击跳转；`Ctrl+Shift+F` |
+| View → Font / Enlarge / Reduce / Resize All | 界面字号 11–20px（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`），行高与表头同步 |
+| 索引文件与 `.NDX/.MDX/.CDX` | 拖入索引文件时在「文件信息」列出；保存后提示索引可能过期（只读，不写索引） |
+| 索引键仅 string/float、表达式 ≤100 字符 | 不实现索引编辑：与只读提示一致，避免生成不兼容索引 |
 
 ### 1.2 PE 结构
 

@@ -9,7 +9,9 @@
   const App = g.App;
   const DBF = g.DBF;
   const T = (k, vars) => g.I18N.t(k, vars);
-  const el = (tag, attrs, children) => App.__el(tag, attrs, children);
+  // Accepts any number of children after `attrs`; arrays are flattened, so
+  // both `el(tag, attrs, a, b)` and `el(tag, attrs, [a, b])` work.
+  const el = (tag, attrs, ...children) => App.__el(tag, attrs, children.flat());
 
   const TYPE_CHOICES = [
     { id: "C", label: () => T("type.C") },
@@ -654,6 +656,90 @@
     columnsMenu(document.querySelector("#columnsBtn"));
   }
 
+  /* ------------------------------------------------------------ word search */
+
+  /** Cross-field finder (the reference tool calls this "Word Search"). */
+  function wordSearchDialog() {
+    const state = App.state;
+    if (!state.header) {
+      App.toast(T("msg.noSource"), "warn");
+      return;
+    }
+    const fields = state.header.fields;
+    const dict = g.DBF_DICT;
+    const MAX = 300;
+    const debounce = (fn, ms) => {
+      let t = 0;
+      return (...args) => {
+        clearTimeout(t);
+        t = setTimeout(() => fn(...args), ms);
+      };
+    };
+
+    const input = el("input", { type: "search", class: "input ws-input", placeholder: T("search.placeholder"), autocomplete: "off" });
+    const caseBox = el("input", { type: "checkbox" });
+    caseBox.checked = !!state.prefs.searchCase;
+    const wholeBox = el("input", { type: "checkbox" });
+    wholeBox.checked = !!state.prefs.searchWhole;
+    const summary = el("div", { class: "ws-summary" });
+    const list = el("div", { class: "ws-list", role: "listbox" });
+
+    const body = el("div", { class: "ws-body" });
+    body.append(
+      el("div", { class: "ws-bar" }, input),
+      el("div", { class: "ws-opts" }, [
+        el("label", { class: "check-row" }, [caseBox, el("span", { text: T("search.case") })]),
+        el("label", { class: "check-row" }, [wholeBox, el("span", { text: T("search.whole") })]),
+      ]),
+      el("p", { class: "hint", text: T("search.wordHint") }),
+      summary,
+      list,
+    );
+
+    const run = () => {
+      const term = input.value;
+      state.prefs.searchCase = caseBox.checked;
+      state.prefs.searchWhole = wholeBox.checked;
+      const hits = term.trim() ? App.findMatches(term, -1) : [];
+      list.replaceChildren();
+      if (!term.trim()) {
+        summary.textContent = T("search.blank");
+        return;
+      }
+      summary.textContent = hits.length
+        ? T("search.results", { n: hits.length }) + (hits.length > MAX ? " · " + T("search.limit", { n: MAX }) : "")
+        : T("search.noResult");
+      for (const hit of hits.slice(0, MAX)) {
+        const field = fields[hit.col];
+        const row = state.rows[hit.row];
+        const info = dict ? dict.describeField(state.source ? state.source.name : "", field.name) : null;
+        const btn = el("button", { class: "ws-item", type: "button", role: "option" },
+          el("span", { class: "ws-where", text: "#" + (hit.row + 1) + " · " + field.name + (info && info.cn ? " · " + info.cn : "") }),
+          el("span", { class: "ws-val", text: row && row.v ? String(row.v[hit.col] == null ? "" : row.v[hit.col]).slice(0, 160) : "" }),
+        );
+        btn.addEventListener("click", () => {
+          App.closeModal();
+          App.selectCell(hit.row, hit.col);
+        });
+        list.appendChild(btn);
+      }
+    };
+
+    const debounced = debounce(run, 180);
+    input.addEventListener("input", debounced);
+    caseBox.addEventListener("change", run);
+    wholeBox.addEventListener("change", run);
+
+    App.modal({
+      title: T("search.wordTitle"),
+      body,
+      wide: true,
+      actions: [{ label: T("common.close") }],
+    });
+    setTimeout(() => input.focus(), 30);
+    run();
+  }
+
   /* --------------------------------------------------------------- encoding */
 
   /** decode the first text cells with a candidate encoding, for the dialog preview */
@@ -790,7 +876,7 @@
       : "";
     const repo = "https://github.com/qingkong9579/dbx.dbf";
     const rows = [
-      [T("dlg.about.version"), "0.3.6"],
+      [T("dlg.about.version"), "0.3.7"],
       [T("dlg.about.author"), T("dlg.about.authorName")],
       [T("dlg.about.source"), repo, true],
       [T("info.version"), "DBF II / III / IV / FoxPro 2.x / 2.5"],
@@ -833,7 +919,9 @@
   App.columnsDialog = columnsDialog;
   App.encodingDialog = encodingDialog;
   App.aboutDialog = aboutDialog;
+  App.wordSearchDialog = wordSearchDialog;
   App.__el = function (tag, attrs, children) {
+    const kids = Array.isArray(children) ? children.flat() : children == null ? [] : [children];
     const node = document.createElement(tag);
     if (attrs) {
       for (const k of Object.keys(attrs)) {
@@ -846,11 +934,9 @@
         else node.setAttribute(k, v);
       }
     }
-    if (children) {
-      for (const c of Array.isArray(children) ? children : [children]) {
-        if (c === null || c === undefined) continue;
-        node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
-      }
+    for (const c of kids) {
+      if (c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
     }
     return node;
   };

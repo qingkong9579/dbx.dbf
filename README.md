@@ -2,7 +2,7 @@
 
 面向证券登记结算交换文件的 DBF 工作台：打开、阅读、编辑、校验、导出 DBF 数据表，内置深市 D-COM、沪市 PROP 与沪市上市公司版字段释义。
 
-- 插件 ID：`com.dbx.dbf` · 版本 `0.3.6` · 前端工作台 + Go 原生 sidecar（CI 构建 windows-x64 / linux-x64 / linux-arm64 / darwin-x64 / darwin-arm64）
+- 插件 ID：`com.dbx.dbf` · 版本 `0.3.7` · 前端工作台 + Go 原生 sidecar（CI 构建 windows-x64 / linux-x64 / linux-arm64 / darwin-x64 / darwin-arm64）
 - 作者：微茫之心 · 仓库：[`qingkong9579/dbx.dbf`](https://github.com/qingkong9579/dbx.dbf) · 问题与建议请走仓库 Issues
 - 宿主要求：DBX `>= 0.5.68`，Host API `1`，sidecar 协议 `stdio-jsonl` / protocol 1
 - 参考实现：EasyDBF（Java，GBK/D-COM/PROP 支持）与 DBF Viewer Plus（Delphi，`DBFPlus.exe`，REA 静态分析，见 [`docs/analysis.md`](docs/analysis.md)）
@@ -30,10 +30,13 @@
 - 虚拟化网格 + 固定表头/行号列、列宽拖拽、自适应列宽、显示/隐藏列、紧凑模式
 - 单元格双击/回车内联编辑，Tab 串列，Esc 取消；数值、日期、逻辑与超长文本即时校验
 - 记录导航（首/上/下/尾、跳转记录号）、分页（100/200/500/1000/5000/全部）
-- 搜索（任意字段或指定字段、上下循环）、过滤（输入关键字或 `字段=值`）、显示已删除记录
+- 搜索（任意字段或指定字段、上下循环，可切换「区分大小写」「整格匹配」）、过滤（输入关键字或 `字段=值`）、显示已删除记录
+- 全文搜索（`Ctrl+Shift+F` 或搜索框「⋯ → 全文搜索…」）：跨全部字段扫描并列出命中位置（行号 · 字段 · 中文名 · 值），点击即可定位
+- 界面字号（11–20px）：`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 或「更多 → 字号」，自动适配行高与表头
 - 记录详情面板：逐字段值 + 中文名 + 复制；备注（M）与二进制（G/P）查看器；少量代码字段（如交易市场 SCDM）直接给出中文含义
 - 全表校验面板：非数值、整数位/小数位超限、日期格式、非法日期、逻辑值、超出字段长度、含换行或控制字符；点击定位到单元格
-- 文件信息面板识别「前缀_YYYYMMDD」命名约定，显示该文件的数据日期
+- 文件信息面板识别「前缀_YYYYMMDD」命名约定，显示该文件的数据日期；同目录拖入的 `NDX` / `MDX` / `CDX` 索引文件会一并列出（只读提示）
+- 保存后若存在同族索引文件，会提示索引未随表更新，需要时请重建
 
 **数据表工具**
 
@@ -48,7 +51,7 @@ CSV、JSON、SQL（标准 / MySQL）、HTML、Markdown、Excel 2003 XML、DBF、
 
 - 主题跟随 DBX（浅色/深色/自动），外观可手动覆盖
 - 中英文界面切换；`setTitle`、插件私有存储（偏好与字段笔记）、受控文件读写全部通过 Host API
-- 快捷键：`Ctrl+S` 保存、`Ctrl+F` 搜索、`F2`/`Enter` 编辑、`Delete` 删除行、`Alt+←/→` 切换列、方向键导航、`Esc` 关闭菜单
+- 快捷键：`Ctrl+S` 保存（`Ctrl+Shift+S` 另存为）、`Ctrl+F` 搜索、`Ctrl+Shift+F` 全文搜索、`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调整字号、`F2`/`Enter` 编辑、`Delete` 删除行、`Alt+←/→` 切换列、方向键导航、`Esc` 关闭菜单
 
 ## 连接类型（新建连接）
 
@@ -106,7 +109,7 @@ CSV、JSON、SQL（标准 / MySQL）、HTML、Markdown、Excel 2003 XML、DBF、
 
 ```bash
 cd backend && go build -o bin/dbx-dbf-backend.exe .   # 编译 sidecar（linux/macos 换 GOOS）
-cd .. && dbx-plugin package .                          # 产出 dist/com.dbx.dbf-0.3.6-<target>.dbxp
+cd .. && dbx-plugin package .                          # 产出 dist/com.dbx.dbf-0.3.7-<target>.dbxp
 dbx-plugin dev --path . --port 5190                    # 独立调试宿主（会启动 sidecar）
 uv run --no-project --python 3.12 python tools/gen-samples.py   # 重新生成构造示例表
 ```
@@ -150,10 +153,11 @@ docs/analysis.md       REA 静态分析记录与设计取舍
 
 ## 发布
 
-`dbx-plugin package .` 产出未签名 `dist/com.dbx.dbf-0.3.6-windows-x64.dbxp` 与 `.artifact.json`（`backend/bin` 会被改写成包内 `bin/windows-x64/dbx-dbf-backend.exe`）；本地安装需在插件中心开启「允许安装未签名开发包」。正式上架流程（`.dbx-store.json`、GitHub Release 候选包、DBX Store 审核与签名、上架要素清单）见 [`docs/store.md`](docs/store.md)。
+`dbx-plugin package .` 产出未签名 `dist/com.dbx.dbf-0.3.7-windows-x64.dbxp` 与 `.artifact.json`（`backend/bin` 会被改写成包内 `bin/windows-x64/dbx-dbf-backend.exe`）；本地安装需在插件中心开启「允许安装未签名开发包」。正式上架流程（`.dbx-store.json`、GitHub Release 候选包、DBX Store 审核与签名、上架要素清单）见 [`docs/store.md`](docs/store.md)。
 
 ## 变更
 
+- `0.3.7`：补齐检索与显示能力——搜索支持「区分大小写」「整格匹配」与跨字段全文搜索；界面字号可调（11–20px）；识别并列出随表索引文件（NDX/MDX/CDX），保存后提示索引可能过期。
 - `0.3.6`：字段释义改为「任意文件 + 列名大小写不敏感」匹配，文件族不匹配时回退到全量并集并标注「通用」；侧栏、字段对话框与信息面板同步显示该标记。
 - `0.3.5`：把「DBF 列名 ↔ 中文名」的对应关系从代码中解耦为独立数据文件 `ui/js/columns-cn.js`，`dict.js` 只保留族判定、来源优先级与置信度等规则；新增「更多 → 字段释义」菜单：导出当前表字段释义 JSON、导入自定义释义（运行期合并、持久化、优先级最高）、清空自定义释义，侧栏与字段对话框会标注「自定义」。
 - `0.3.4`：校验规则增加「整数位超出上限」与「含换行或控制字符」，问题列表随界面语言切换；详情面板为交易市场代码等少量代码字段给出中文含义；文件信息面板识别「前缀_YYYYMMDD」命名并显示数据日期；新建表可选表版本（dBase III+/IV/V）并记住上次选择。
