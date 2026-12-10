@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "com.dbx.dbf"
-	pluginVersion = "0.3.7"
+	pluginVersion = "0.3.9"
 
 	maxReadChunk = 1024 * 1024 // 单次 dbf/read 上限
 	maxWriteByte = 1024 * 1024 // 单次 dbf/write-chunk 上限
@@ -33,8 +33,8 @@ const (
 var dbxVersions = map[byte]bool{
 	0x02: true, 0x03: true, 0x04: true, 0x05: true, 0x07: true,
 	0x30: true, 0x31: true, 0x32: true, 0x43: true, 0x63: true,
-	0x7B: true, 0x83: true, 0x8B: true, 0xCB: true, 0xE5: true,
-	0xF5: true, 0xFB: true,
+	0x7B: true, 0x83: true, 0x8B: true, 0x8E: true, 0xCB: true,
+	0xE5: true, 0xF5: true, 0xFB: true,
 }
 
 var memoExts = map[string]bool{".dbt": true, ".fpt": true}
@@ -60,10 +60,13 @@ type tableInfo struct {
 }
 
 type writeSession struct {
+	mu      sync.Mutex
 	file    *os.File
 	tmp     string
 	target  string
 	written int64
+	created time.Time
+	closed  bool
 }
 
 type plugin struct {
@@ -148,7 +151,8 @@ type lifecycle struct {
 }
 
 func (l lifecycle) config() config {
-	cfg := config{Source: "file", Encoding: "auto", AllowWrite: true}
+	// Missing allow_write must mean read-only: never grant file replacement by default.
+	cfg := config{Source: "file", Encoding: "auto", AllowWrite: false}
 	get := func(key string) string {
 		raw, ok := l.Connection.ExternalConfig[key]
 		if !ok {
@@ -240,10 +244,24 @@ func headerOf(path string) (tableInfo, error) {
 	info.Records = binary.LittleEndian.Uint32(head[4:8])
 	headerLen := int(binary.LittleEndian.Uint16(head[8:10]))
 	recordLen := int(binary.LittleEndian.Uint16(head[10:12]))
-	if headerLen < 33 || recordLen <= 0 {
+	if headerLen < 33 || recordLen <= 0 || int64(headerLen) > stat.Size() {
 		return info, errors.New("DBF 文件头损坏（记录长度或头长度非法）")
 	}
-	fields := (headerLen - 33) / 32
+	// Count descriptors up to the 0x0D terminator. Formula (headerLen-33)/32
+	// over-counts Visual FoxPro tables because their 263-byte backlink area is
+	// included in headerLen.
+	header := make([]byte, headerLen)
+	copy(header, head)
+	if _, err := io.ReadFull(file, header[32:]); err != nil {
+		return info, fmt.Errorf("读取字段描述区失败：%v", err)
+	}
+	fields := 0
+	for off := 32; off+32 <= headerLen; off += 32 {
+		if header[off] == 0x0D {
+			break
+		}
+		fields++
+	}
 	if fields > 0 {
 		info.Fields = fields
 	}
@@ -258,8 +276,14 @@ func (p *plugin) resolve(c config, name string) (string, error) {
 		return "", err
 	}
 	if c.Source != "folder" {
-		if name != "" && !strings.EqualFold(filepath.Base(c.File), filepath.Base(name)) {
-			return "", errors.New("该连接只允许访问配置的单个文件")
+		base := filepath.Base(c.File)
+		if name != "" && !strings.EqualFold(base, filepath.Base(name)) {
+			// The memo companion (.DBT/.FPT) is part of the same logical table.
+			memo := c.memoFor(c.File)
+			if memo == "" || !strings.EqualFold(memo, filepath.Base(name)) {
+				return "", errors.New("该连接只允许访问配置的单个文件")
+			}
+			return filepath.Join(filepath.Dir(c.File), filepath.Base(name)), nil
 		}
 		return c.File, nil
 	}
@@ -280,6 +304,15 @@ func (p *plugin) resolve(c config, name string) (string, error) {
 	}
 	if info, err := os.Stat(full); err != nil || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("数据表不存在：%s", clean)
+	}
+	// Reject symlinks that escape the configured directory.
+	resolved, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", fmt.Errorf("无法解析数据表路径：%s", clean)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil || !strings.EqualFold(filepath.Clean(filepath.Dir(resolved)), filepath.Clean(resolvedDir)) {
+		return "", errors.New("数据表不在连接目录内")
 	}
 	return full, nil
 }
@@ -482,15 +515,34 @@ func (p *plugin) Handle(_ dbx.RequestContext, method string, raw json.RawMessage
 			return nil, dbx.NewError(-32000, "只能写回 .DBF 文件")
 		}
 		p.mu.Lock()
+		// Reclaim abandoned sessions (e.g. the UI was closed mid-save).
+		for oldToken, old := range p.writes {
+			if time.Since(old.created) > time.Hour {
+				old.mu.Lock()
+				if !old.closed {
+					_ = old.file.Close()
+					old.closed = true
+				}
+				_ = os.Remove(old.tmp)
+				old.mu.Unlock()
+				delete(p.writes, oldToken)
+			}
+		}
+		for _, active := range p.writes {
+			if strings.EqualFold(active.target, path) {
+				p.mu.Unlock()
+				return nil, dbx.NewError(-32000, "该文件已有正在进行的写入会话")
+			}
+		}
 		p.seq++
 		token := fmt.Sprintf("w-%d-%d", time.Now().UnixNano(), p.seq)
-		tmp := path + fmt.Sprintf(".dbx-%d.tmp", p.seq)
+		tmp := path + fmt.Sprintf(".dbx-%d-%d.tmp", time.Now().UnixNano(), p.seq)
 		file, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			p.mu.Unlock()
 			return nil, dbx.NewError(-32000, err.Error())
 		}
-		p.writes[token] = &writeSession{file: file, tmp: tmp, target: path}
+		p.writes[token] = &writeSession{file: file, tmp: tmp, target: path, created: time.Now()}
 		p.mu.Unlock()
 		return map[string]any{"token": token, "target": filepath.Base(path)}, nil
 
@@ -516,6 +568,11 @@ func (p *plugin) Handle(_ dbx.RequestContext, method string, raw json.RawMessage
 		if !ok {
 			return nil, dbx.NewError(-32000, "写入会话不存在或已结束")
 		}
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.closed {
+			return nil, dbx.NewError(-32000, "写入会话已结束")
+		}
 		if req.Offset != session.written {
 			return nil, dbx.NewError(-32000, "数据块顺序不正确")
 		}
@@ -540,8 +597,23 @@ func (p *plugin) Handle(_ dbx.RequestContext, method string, raw json.RawMessage
 		if !ok {
 			return nil, dbx.NewError(-32000, "写入会话不存在或已结束")
 		}
-		_ = session.file.Sync()
-		_ = session.file.Close()
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.closed {
+			return nil, dbx.NewError(-32000, "写入会话已结束")
+		}
+		if err := session.file.Sync(); err != nil {
+			_ = session.file.Close()
+			session.closed = true
+			_ = os.Remove(session.tmp)
+			return nil, dbx.NewError(-32000, "刷新文件失败："+err.Error())
+		}
+		if err := session.file.Close(); err != nil {
+			session.closed = true
+			_ = os.Remove(session.tmp)
+			return nil, dbx.NewError(-32000, "关闭临时文件失败："+err.Error())
+		}
+		session.closed = true
 		backup := ""
 		if _, err := os.Stat(session.target); err == nil {
 			backup = session.target + ".bak"
@@ -577,12 +649,29 @@ func (p *plugin) Handle(_ dbx.RequestContext, method string, raw json.RawMessage
 		delete(p.writes, req.Token)
 		p.mu.Unlock()
 		if ok {
-			_ = session.file.Close()
+			session.mu.Lock()
+			if !session.closed {
+				_ = session.file.Close()
+				session.closed = true
+			}
 			_ = os.Remove(session.tmp)
+			session.mu.Unlock()
 		}
 		return map[string]any{"success": true}, nil
 
 	case "plugin/shutdown":
+		p.mu.Lock()
+		for token, session := range p.writes {
+			session.mu.Lock()
+			if !session.closed {
+				_ = session.file.Close()
+				session.closed = true
+			}
+			_ = os.Remove(session.tmp)
+			session.mu.Unlock()
+			delete(p.writes, token)
+		}
+		p.mu.Unlock()
 		return map[string]any{"success": true}, nil
 	}
 	return nil, dbx.MethodNotFound(method)
@@ -618,7 +707,3 @@ func main() {
 		os.Exit(1)
 	}
 }
-
-
-
-

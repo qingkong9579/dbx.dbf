@@ -131,7 +131,7 @@ REA CLI（`rea-agents@6.5.0`）的 `analyze` / `decompile` / `function` 依赖�
 最初按「纯前端、无原生后端」落地（0.1.0），因为沙箱已能覆盖打开/保存/导出。要进入 DBX 的「新建连接」流程后，方案改为 **connection-provider + Go sidecar**，理由与约束如下：
 
 - 连接的生命周期归宿主：`connection/test|connect|disconnect` 只能由 sidecar 应答，前端 iframe 无法参与；连接打开工作台时宿主只传 `{connectionId, providerId, connectionType}`，**不传配置路径**，所以读取/写回都必须回到 sidecar。
-- 因此 `backend/main.go` 承担三件事：解析宿主下发的连接配置、按 `dbf/read` 分块供数（≤1 MiB/次，UI 用 512 KiB）、按 `dbf/write-begin|chunk|commit` 原子落盘（临时文件 + `.bak` + rename）。配置持久化到 `DBX_PLUGIN_DATA_DIR/connections.json`，工作台刷新时可用连接 ID 反查。
+- 因此 `backend/main.go` 承担三件事：解析宿主下发的连接配置、按 `dbf/read` 分块供数（sidecar 单次上限 1 MiB，UI 按 4 MiB 请求并由 sidecar 截断）、按 `dbf/write-begin|chunk|commit` 原子落盘（临时文件 + `.bak` + rename）。配置持久化到 `DBX_PLUGIN_DATA_DIR/connections.json`，工作台刷新时可用连接 ID 反查。
 - Go SDK 的 `Handler.Handle` 会对非 `plugin/initialize` 方法**并发**执行，同一连接上的 `connect` 与 `info` 不保证顺序；UI 侧改为 `connect` 成功后再拉 `dbf/info`，sidecar 侧对 `conns` 加锁。
 - 打包：`dbx-plugin package` 只认 `dbx-plugin.toml` 的 `[package].include`，sidecar 必须位于 include 内；产物里的二进制被改写到 `bin/<target>/`，manifest 中的 `entrypoints.backend.executable` 在打包时同步改写（源清单里写 `backend/bin/dbx-dbf-backend.exe`，包内是 `bin/windows-x64/dbx-dbf-backend.exe`）。
 - 表单字段的 `picker` 在桌面端写绝对路径、在网页端转成上传（写入 `content_field`）；`accept` 是数组而非字符串，`visible_when` 的 `one_of` 同样必须是数组。
@@ -161,3 +161,13 @@ REA CLI（`rea-agents@6.5.0`）的 `analyze` / `decompile` / `function` 依赖�
 3. 文档中的本机绝对路径（工作目录、`C:\Users\…`、可执行文件路径）改为中性描述；`docs/store.md` 的自检命令改为相对路径。
 4. 仓库不含规范 PDF 原文、`DBFPlus.exe`、分析脚本输出、`dist/`、`.dbx-dev/`、`backend/bin/` 与本机截图（`.gitignore` 已覆盖构建产物）。
 5. 字段字典只保留「字段名 + 中文释义 + 类型/长度」这类事实性信息，不复制规范正文、表格排版或说明全文。
+
+## 8. 0.3.8–0.3.9 正确性修复记录
+
+- VFP `T` 日期时间字段的前 4 字节是标准 Julian Day Number（`2451545` = `2000-01-01`），旧实现额外加了 `1721426`，导致所有日期显示偏移约 4700 年；现已改为直接按 JDN 换算，并新增 `dateToJulian` 与 `dateTimeToParts` 用于回写。
+- VFP `Y` 货币字段是 8 字节有符号整数（放大 10000 倍），`B` 是 8 字节双精度；旧实现分别按 float64 写入，T/Y/B 回写均会损坏数据。现在按字段类型编码，并对空值写入 0。
+- 导出层统一以「可见字段 → 原列索引」映射值；旧实现隐藏任意列后 CSV/JSON/SQL/HTML/Markdown/Excel/DBF 导出都会错位。
+- `toCsv` 之前不检查 `includeDeleted`，`toMarkdown` / `toHtml` / `toSpreadsheetXml` 也忽略该选项；现在四种格式统一按选项过滤，DBF/定长文本走同一套导出范围。
+- 备注读取改为按当前编码解码，支持跨多个 512 字节块读取 `.DBT`，二进制查看直接使用原始字节，避免 windows-1252 对 0x80–0x9F 的映射把十六进制值改错。
+- 连接模式切表、刷新或打开新文件前统一确认未保存修改；sidecar 写入会话增加互斥锁、同目标互斥、超时清理与关闭时清理。
+- DBX 编辑/替换连接后可能复用同一 `connectionId` 重新投递 Workbench context；旧实现只在 id 变化时处理 `onContext`，会继续显示旧文件。现在 `onContext` 总是重新读取 `dbf/info` 并比较配置（path/folder/tables），同一 id 配置变化时重新加载；连接工作台打开本地文件时保留连接上下文并显示「已离开连接」，便于返回。

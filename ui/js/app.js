@@ -351,8 +351,10 @@
     search: { term: "", field: -1, hits: [], at: -1 },
     issues: [],
     busy: false,
-    files: [], // multi-open
+    files: [], // multi-open display names
+    openBundle: null, // {dbfs, memos, idxs} from the last multi-file pick
     conn: null, // {id, info} while opened from a DBF connection provider
+    detached: false, // a local file is open while a connection is still available
   };
 
   const ui = {};
@@ -412,10 +414,16 @@
 
   /** table object in the shape DBF exports/validate expect */
   function tableOf(rows, fields) {
+    const cols = fields || state.header.fields;
     return {
-      fields: fields || state.header.fields,
+      fields: cols,
       rows,
-      value: (r, i) => (r.v ? r.v[i] : r[i]),
+      // `fields` may be a visible subset: map each column back to its original index.
+      value: (r, i) => {
+        const f = cols[i];
+        const at = f && f.index != null ? f.index : i;
+        return r.v ? r.v[at] : r[at];
+      },
       deleted: (r) => !!(r && r.del),
     };
   }
@@ -428,11 +436,20 @@
   /* -------------------------------------------------------------- filtering */
 
   const filterCache = { key: "", list: [] };
+  const viewCache = { key: "", list: [] };
 
-  function filterRows() {
+  /** Invalidate both the text-filter cache and the sorted view index. */
+  function invalidateView() {
+    filterCache.key = "";
+    viewCache.key = "";
+  }
+
+  function filterRows(includeDeleted) {
     const text = state.view.filter.trim();
-    if (!text) return state.rows.map((_, i) => i);
-    if (filterCache.key === text) return filterCache.list;
+    const showDel = includeDeleted === undefined ? !!state.prefs.showDeleted : !!includeDeleted;
+    const cacheKey = text + "\u0000" + (showDel ? "1" : "0");
+    if (!text && showDel) return state.rows.map((_, i) => i);
+    if (filterCache.key === cacheKey) return filterCache.list;
     const terms = text.split(/\s+/).filter(Boolean).map((term) => {
       const m = term.match(/^([A-Za-z0-9_]+)\s*[:=]\s*(.*)$/);
       if (m) {
@@ -444,6 +461,7 @@
     const out = [];
     for (let i = 0; i < state.rows.length; i += 1) {
       const row = state.rows[i];
+      if (row.del && !showDel) continue;
       let ok = true;
       for (const t of terms) {
         if (t.field >= 0) {
@@ -467,7 +485,7 @@
       }
       if (ok) out.push(i);
     }
-    filterCache.key = text;
+    filterCache.key = cacheKey;
     filterCache.list = out;
     return out;
   }
@@ -495,8 +513,15 @@
     return copy;
   }
 
-  function viewIndices() {
-    return sortList(filterRows());
+  function viewIndices(includeDeleted) {
+    const showDel = includeDeleted === undefined ? !!state.prefs.showDeleted : !!includeDeleted;
+    const key = state.view.filter + "\u0000" + state.view.sort.col + ":" + state.view.sort.dir +
+      "\u0000" + state.rows.length + "\u0000" + (showDel ? "1" : "0");
+    if (viewCache.key === key) return viewCache.list;
+    const list = sortList(filterRows(includeDeleted));
+    viewCache.key = key;
+    viewCache.list = list;
+    return list;
   }
 
   function pageSize() {
@@ -558,32 +583,39 @@
     const enable = (node, on) => {
       if (node) node.disabled = !on;
     };
-    enable($("#saveBtn"), has && !state.readonly && !state.header.hasMemo);
+    const writable = has && !state.readonly && DBF.canEncode(state.encoding);
+    const editable = writable && !state.header.hasMemo;
+    enable($("#saveBtn"), editable);
     enable($("#exportBtn"), has);
     enable($("#exportMenuBtn"), has);
     enable($("#printBtn"), has);
-    enable($("#addRowBtn"), has && !state.readonly);
-    enable($("#delRowBtn"), has && !state.readonly && state.sel.row >= 0);
-    enable($("#restoreRowBtn"), has && !state.readonly && state.sel.row >= 0 && state.rows[state.sel.row] && state.rows[state.sel.row].del);
-    enable($("#commitBtn"), has && !state.readonly);
-    enable($("#addFieldBtn"), has && !state.readonly && !state.header.hasMemo);
+    enable($("#addRowBtn"), editable);
+    enable($("#delRowBtn"), editable && state.sel.row >= 0);
+    enable($("#restoreRowBtn"), editable && state.sel.row >= 0 && state.rows[state.sel.row] && state.rows[state.sel.row].del);
+    enable($("#commitBtn"), editable);
+    enable($("#addFieldBtn"), editable);
     $("#saveBtn").classList.toggle("dirty", state.dirty);
     ui.stDirty.textContent = state.dirty ? T("status.dirty") : "";
     const connected = !!(state.conn && state.source && state.source.connectionId);
+    const detached = !!(state.conn && state.source && !state.source.connectionId);
     if (has) {
-      ui.fileName.title = connected
-        ? (state.conn.info.path || connTitle()) + " — " + T("conn.hint")
+      ui.fileName.title = connected || detached
+        ? (state.conn.info.path || connTitle()) + " — " + T(connected ? "conn.hint" : "conn.detachedHint")
         : state.source ? state.source.path || state.source.name : "";
     }
     ui.stTrace.textContent = connected
       ? T("status.connection", { name: connTitle() })
-      : state.readonly
-        ? T("status.readonly")
-        : state.sample
-          ? T("status.sample")
-          : "";
-    ui.stTrace.title = connected
-      ? (state.conn.info.path || "") + (state.readonly ? " — " + T("conn.readonly") : "")
+      : detached
+        ? T("status.detached", { name: connTitle() })
+        : state.readonly
+          ? T("status.readonly")
+          : state.sample
+            ? T("status.sample")
+            : "";
+    ui.stTrace.title = connected || detached
+      ? (state.conn.info.path || "") +
+        (detached ? " — " + T("conn.detachedHint") : "") +
+        (state.readonly ? " — " + T("conn.readonly") : "")
       : "";
   }
 
@@ -645,6 +677,7 @@
         if (s.col !== f.index) state.view.sort = { col: f.index, dir: 1 };
         else if (s.dir === 1) state.view.sort = { col: f.index, dir: -1 };
         else state.view.sort = { col: -1, dir: 0 };
+        invalidateView();
         renderGrid();
       });
       headRow.appendChild(th);
@@ -663,7 +696,7 @@
         const v = row.v[f.index];
         const td = el("td", {});
         td.dataset.col = String(f.index);
-        if (f.kind === "number" || f.kind === "integer" || f.kind === "currency") td.classList.add("num");
+        if (f.kind === "number" || f.kind === "integer" || f.kind === "currency" || f.type === "B" || f.type === "O") td.classList.add("num");
         if (v === "" || v === null || v === undefined) td.classList.add("empty-val");
         setCellText(td, v, f);
         if (idx === state.sel.row && f.index === state.sel.col) td.classList.add("is-active-cell");
@@ -692,7 +725,7 @@
       td.title = T("panel.memo");
       return;
     }
-    if (f.kind === "binary" && s) {
+    if (f.kind === "binary" && f.type !== "B" && f.type !== "O" && s) {
       td.textContent = "◘ " + s;
       return;
     }
@@ -862,7 +895,7 @@
         btn.addEventListener("click", () => showMemo(f, v));
         tools.appendChild(btn);
       }
-      if ((f.kind === "binary" || f.kind === "memo") && !empty) {
+      if (((f.kind === "binary" && f.type !== "B" && f.type !== "O") || f.kind === "memo") && !empty) {
         const btn = el("button", { class: "rec-action", type: "button", text: T("panel.binary") });
         btn.addEventListener("click", () => showBinary(f, v));
         tools.appendChild(btn);
@@ -913,7 +946,8 @@
       ui.stIssues.className = "status-item badge-ok";
     }
     const encName = state.encoding === "gbk" ? "GBK" : state.encoding.toUpperCase();
-    ui.stEncoding.textContent = state.manualEncoding ? encName + " · " + T("enc.manual") : encName;
+    ui.stEncoding.textContent = (state.manualEncoding ? encName + " · " + T("enc.manual") : encName) +
+      (DBF.canEncode(state.encoding) ? "" : " · " + T("enc.readonlyTag"));
   }
 
   function renderIssues() {
@@ -962,7 +996,7 @@
       ui.memoBox.appendChild(btn);
       return;
     }
-    if (!state.sel.row || !state.rows[state.sel.row]) return;
+    if (state.sel.row < 0 || !state.rows[state.sel.row]) return;
     const row = state.rows[state.sel.row];
     const f = state.header.fields[state.sel.col];
     if (!f) return;
@@ -975,6 +1009,7 @@
   function renderMemoText(text) {
     const ta = el("textarea", { class: "memo-text", spellcheck: "false" });
     ta.value = text;
+    ta.readOnly = true;
     const meta = el("div", { class: "memo-meta", text: text.length + " chars" });
     const actions = el("div", { class: "memo-actions" });
     const copyBtn = el("button", { class: "btn tiny", type: "button", text: T("common.copy") });
@@ -1037,12 +1072,20 @@
       toast(T("msg.readOnly"), "warn");
       return;
     }
+    if (!DBF.canEncode(state.encoding)) {
+      toast(T("enc.noWrite", { enc: state.encoding.toUpperCase() }), "warn");
+      return;
+    }
     const f = state.header.fields[colIdx];
     if (!f) return;
-    if (f.kind === "memo" || f.kind === "binary") {
+    if (f.kind === "memo" || (f.kind === "binary" && f.type !== "B" && f.type !== "O")) {
       selectCell(rowIdx, colIdx);
       const v = state.rows[rowIdx].v[colIdx];
       if (f.kind === "memo") showMemo(f, v);
+      return;
+    }
+    if (state.header.hasMemo) {
+      toast(T("msg.readOnly"), "warn");
       return;
     }
     if (td.querySelector("input")) return;
@@ -1068,8 +1111,9 @@
           setCellText(td, prev, f);
           return;
         }
-        state.rows[rowIdx].v[colIdx] = next;
+        state.rows[rowIdx].v[colIdx] = f.kind === "date" && next.trim() ? DBF.fmtDate(next) : next;
         state.dirty = true;
+        invalidateView();
       }
       setCellText(td, state.rows[rowIdx].v[colIdx], f);
       if (commit) {
@@ -1097,7 +1141,7 @@
 
   function validateCell(f, value) {
     const v = String(value == null ? "" : value);
-    if (f.kind === "number") {
+    if (f.kind === "number" || f.type === "B" || f.type === "O") {
       if (v.trim() && !/^-?\d+(\.\d+)?$/.test(v.trim().replace(/,/g, ""))) return T("dlg.field.invalidLength");
       if (v.trim().length > f.length) return T("dlg.field.invalidLength") + " (" + f.length + ")";
       if (f.decimals && v.indexOf(".") >= 0 && (v.split(".")[1] || "").length > f.decimals) return T("dlg.field.invalidLength");
@@ -1125,10 +1169,15 @@
     if (!state.header) return;
     const table = tableOf(state.rows);
     const res = DBF.validateTable(table, { maxIssues: 300, limit: 50000 });
-    state.issues = res.issues.slice(0, 300).map((x) => {
-      const idx = state.rows.indexOf(x.row);
-      return { row: idx < 0 ? 0 : idx, field: x.field, fieldIndex: x.fieldIndex, value: x.value, problem: x.problem, code: x.code || "", limit: x.limit };
-    });
+    state.issues = res.issues.slice(0, 300).map((x) => ({
+      row: x.rowIndex != null ? x.rowIndex : 0,
+      field: x.field,
+      fieldIndex: x.fieldIndex,
+      value: x.value,
+      problem: x.problem,
+      code: x.code || "",
+      limit: x.limit,
+    }));
     renderIssues();
     renderStatus();
   }, 260);
@@ -1193,30 +1242,13 @@
         toast(T("msg.unsupported", { name: sources[0].name }), "err");
         return;
       }
-      const target = dbfs[0];
-      const buf = await readAll(target, (at, total) => {
-        const bar = $(".loading-bar");
-        if (bar && total) bar.style.width = Math.max(6, Math.round((at / total) * 92)) + "%";
-      });
-      const header0 = DBF.parseHeader(buf);
-      const recSample = buf.subarray(header0.headerLength, Math.min(buf.length, header0.headerLength + header0.recordLength * 64));
-      const auto = DBF.detectEncoding(header0, recSample);
-      const pick = pickEncoding(header0, auto, target.name);
-      loadTable(target, buf, header0, pick.enc, auto.encoding, pick.manual);
-
-      if (header0.hasMemo) {
-        const stem = stemOf(target.name);
-        const match = memos.find((m) => stemOf(m.name) === stem) || memos[0];
-        if (match) await attachMemo(match);
-      }
-      state.indexFiles = idxs.map((s) => ({
-        name: s.name,
-        kind: extOf(s.name).toUpperCase(),
-        size: s.size || 0,
-        stem: stemOf(s.name),
-      }));
-      state.files = dbfs.slice(1).map((s) => s.name);
-      toast(T("msg.opened", { name: baseName(target.name) }), "ok");
+      if (!(await confirmDiscardChanges())) return;
+      const hadConnection = !!state.conn;
+      state.openBundle = { dbfs, memos, idxs };
+      state.files = dbfs.map((s) => s.name);
+      await openDbfSource(dbfs[0], memos, idxs);
+      state.detached = hadConnection;
+      toast(T("msg.opened", { name: baseName(dbfs[0].name) }), "ok");
     } catch (err) {
       console.error(err);
       toast(T("msg.parseError", { err: err && err.message ? err.message : String(err) }), "err");
@@ -1225,6 +1257,35 @@
       loadingBar(false);
       renderAll();
     }
+  }
+
+  /** Read and activate one DBF source; memo/index companions are optional. */
+  async function openDbfSource(target, memos, idxs) {
+    const buf = await readAll(target, (at, total) => {
+      const bar = $(".loading-bar");
+      if (bar && total) bar.style.width = Math.max(6, Math.round((at / total) * 92)) + "%";
+    });
+    const header0 = DBF.parseHeader(buf);
+    const recSample = buf.subarray(header0.headerLength, Math.min(buf.length, header0.headerLength + header0.recordLength * 64));
+    const auto = DBF.detectEncoding(header0, recSample);
+    const pick = pickEncoding(header0, auto, target.name);
+    loadTable(target, buf, header0, pick.enc, auto.encoding, pick.manual);
+
+    if (header0.hasMemo) {
+      const stem = stemOf(target.name);
+      const match = (memos || []).find((m) => stemOf(m.name) === stem) ||
+        ((memos || []).length === 1 ? memos[0] : null);
+      if (match) await attachMemo(match);
+    }
+    const targetStem = stemOf(target.name);
+    state.indexFiles = (idxs || [])
+      .filter((s) => stemOf(s.name) === targetStem)
+      .map((s) => ({
+        name: s.name,
+        kind: extOf(s.name).toUpperCase(),
+        size: s.size || 0,
+        stem: stemOf(s.name),
+      }));
   }
 
   /**
@@ -1281,7 +1342,7 @@
     ui.filterClear.hidden = true;
     ui.showDeleted.checked = !!state.prefs.showDeleted;
     state.search = { term: "", field: -1, hits: [], at: -1 };
-    filterCache.key = "";
+    invalidateView();
     fillSearchFields();
     state.view.widths = autoWidths(header, decoded.rows);
     scheduleValidate();
@@ -1314,7 +1375,10 @@
   function decodeRows(buf, header, enc) {
     const rows = [];
     const recLen = header.recordLength;
-    const maxRows = Math.min(header.recordCount, Math.floor((buf.length - header.headerLength) / recLen));
+    const capacity = Math.floor((buf.length - header.headerLength) / recLen);
+    // Some exporters leave the header record count at 0 even when data exists.
+    const declared = header.recordCount > 0 ? header.recordCount : capacity;
+    const maxRows = Math.min(declared, capacity);
     for (let i = 0; i < maxRows; i += 1) {
       const at = header.headerLength + i * recLen;
       if (at + recLen > buf.length) break;
@@ -1324,7 +1388,12 @@
         const f = header.fields[fi];
         const start = at + f.offset;
         const bytes = buf.subarray(start, start + f.length);
-        v[fi] = f.kind === "memo" ? (DBF.memoPointer(f, bytes) ? String(DBF.memoPointer(f, bytes)) : "") : DBF.rawToDisplay(f, bytes, enc);
+        if (f.kind === "memo") {
+          const ptr = DBF.memoPointer(f, bytes);
+          v[fi] = ptr ? String(ptr) : "";
+        } else {
+          v[fi] = DBF.rawToDisplay(f, bytes, enc);
+        }
       }
       rows.push({ v, del });
     }
@@ -1340,7 +1409,7 @@
         const start = Math.max(0, offset);
         const end = Math.min(buf.length, start + length);
         return buf.subarray(start, end);
-      });
+      }, state.encoding);
       await reader.init();
       state.memo = { reader, kind, name: src.name, buffer: buf, cache: new Map() };
       if (!state.sources.includes(src)) state.sources.push(src);
@@ -1393,21 +1462,13 @@
   function openMemoDialog(field, text) {
     const ta = el("textarea", { class: "textarea", spellcheck: "false" });
     ta.value = text;
+    // Memo writing is not implemented (saving memo tables is disabled), so keep
+    // the viewer strictly read-only instead of accepting edits that cannot persist.
+    ta.readOnly = true;
     App.modal({
       title: T("dlg.memo.title") + " · " + field.name,
       body: ta,
-      actions: [
-        { label: T("common.cancel") },
-        {
-          label: T("common.ok"),
-          primary: true,
-          onClick: () => {
-            state.memo.cache.set(String(state.rows[state.sel.row].v[field.index]), ta.value);
-            state.dirty = true;
-            renderDetail();
-          },
-        },
-      ],
+      actions: [{ label: T("common.close"), primary: true }],
     });
   }
 
@@ -1421,9 +1482,11 @@
       App.modal({ title: T("dlg.binary.title") + " · " + field.name, body, actions: [{ label: T("dlg.memo.load"), onClick: loadMemoFile }, { label: T("common.close") }] });
       return;
     }
-    state.memo.reader.read(n).then((text) => {
-      const raw = [];
-      for (let i = 0; i < text.length; i += 1) raw.push(text.charCodeAt(i) & 0xff);
+    state.memo.reader.readBytes(n).then((body) => {
+      const MAX_BYTES = 256 * 1024;
+      const bytes = body || new Uint8Array(0);
+      const truncated = bytes.length > MAX_BYTES;
+      const raw = Array.from(truncated ? bytes.subarray(0, MAX_BYTES) : bytes);
       const lines = [];
       for (let i = 0; i < raw.length; i += 16) {
         const slice = raw.slice(i, i + 16);
@@ -1431,7 +1494,8 @@
         const ascii = slice.map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : ".")).join("");
         lines.push(i.toString(16).padStart(6, "0") + "  " + hexPart + "  " + ascii);
       }
-      hex.textContent = lines.join("\n") || T("common.empty");
+      hex.textContent = (lines.join("\n") || T("common.empty")) +
+        (truncated ? "\n… " + T("view.truncated", { n: MAX_BYTES }) : "");
     });
     App.modal({ title: T("dlg.binary.title") + " · " + field.name, body, wide: true, actions: [{ label: T("common.close") }] });
   }
@@ -1442,6 +1506,10 @@
     if (!state.header) return;
     if (state.readonly) {
       toast(T("msg.readOnly"), "warn");
+      return;
+    }
+    if (!DBF.canEncode(state.encoding)) {
+      toast(T("enc.noWrite", { enc: state.encoding.toUpperCase() }), "err");
       return;
     }
     if (state.header.hasMemo) {
@@ -1466,6 +1534,7 @@
         const res = await writeBack(out.bytes, name);
         state.dirty = false;
         state.buf = out.bytes;
+        state.header = out.header;
         state.source = Object.assign({}, state.source, { size: out.bytes.length });
         const backup = res && res.backup ? baseName(res.backup) : "";
         toast(backup ? T("msg.saveBackup", { name, backup }) : T("msg.saveOk", { name }), "ok");
@@ -1476,10 +1545,15 @@
       const ok = await Host.save(name, out.bytes, "application/x-dbf");
       if (ok) {
         state.dirty = false;
+        state.buf = out.bytes;
+        state.header = out.header;
         toast(T("msg.saveOk", { name }), "ok");
         warnStaleIndexes();
         if (asName && state.source) {
-          state.source = Object.assign({}, state.source, { name, path: name });
+          const nextSource = Object.assign({}, state.source, { name, path: name, size: out.bytes.length });
+          delete nextSource.connectionId;
+          state.source = nextSource;
+          state.detached = !!state.conn;
         }
         renderChrome();
       } else {
@@ -1500,15 +1574,19 @@
     }
     const fields = visibleFields();
     const indices = opts.rows || viewIndices();
-    const rows = indices.map((i) => state.rows[i]);
-    const view = tableOf(rows, fields);
+    const allRows = indices.map((i) => state.rows[i]);
+    // Every exporter receives the same row set; only DBF/TXT rebuild paths need
+    // an explicit deleted-record pass because they do not go through toXxx().
+    const includeDeleted = !!opts.includeDeleted;
+    const exportRows = includeDeleted ? allRows : allRows.filter((r) => !r.del);
+    const view = tableOf(allRows, fields);
     const base = stemOf(state.source ? state.source.name : "table") || "TABLE";
     const format = opts.format;
     let bytes;
     let name = opts.filename || base + "." + (format === "xlsx" ? "xml" : format === "markdown" ? "md" : format);
     const exportOpts = {
-      rows,
-      includeDeleted: !!opts.includeDeleted,
+      rows: allRows,
+      includeDeleted,
       header: opts.header !== false,
     };
     switch (format) {
@@ -1533,9 +1611,10 @@
       case "dbf": {
         const out = DBF.buildDbf({
           fields: fields,
-          rows: rows.map((r) => r.v),
-          deleted: rows.map((r) => r.del),
+          rows: exportRows.map((r) => fields.map((f) => r.v[f.index])),
+          deleted: exportRows.map((r) => r.del),
           encoding: opts.encoding || state.encoding,
+          ldid: DBF.encodingLdid(opts.encoding || state.encoding),
         });
         bytes = out.bytes;
         name = opts.filename || base + ".dbf";
@@ -1543,7 +1622,7 @@
       }
       case "txt": {
         const list = [];
-        for (const r of rows) {
+        for (const r of exportRows) {
           list.push(fields.map((f) => String(r.v[f.index] || "").padEnd(f.length, " ")).join(""));
         }
         bytes = DBF.encodeText(list.join("\r\n") + "\r\n", opts.encoding || state.encoding);
@@ -1552,9 +1631,11 @@
       default:
         return;
     }
-    Host.save(name, bytes, "application/octet-stream").then((ok) => {
-      if (ok) toast(T("msg.exportOk", { name }), "ok");
-    });
+    Host.save(name, bytes, "application/octet-stream")
+      .then((ok) => {
+        if (ok) toast(T("msg.exportOk", { name }), "ok");
+      })
+      .catch((err) => toast(T("msg.saveFail", { err: String((err && err.message) || err) }), "err"));
   }
 
   /* ------------------------------------------------------------- operations */
@@ -1563,8 +1644,9 @@
     if (!state.header) return;
     const v = state.header.fields.map((f) => (f.kind === "logical" ? "F" : ""));
     state.rows.push({ v, del: false });
+    state.header.recordCount = state.rows.length;
     state.dirty = true;
-    filterCache.key = "";
+    invalidateView();
     const last = state.rows.length - 1;
     const all = viewIndices();
     const pos = all.indexOf(last);
@@ -1579,7 +1661,7 @@
     const row = state.rows[state.sel.row];
     row.del = !row.del;
     state.dirty = true;
-    filterCache.key = "";
+    invalidateView();
     renderAll();
   }
 
@@ -1712,14 +1794,14 @@
       return;
     }
     const fieldIdx = Number(ui.searchField.value);
-    const hits = findMatches(term, fieldIdx);
+    const hits = findMatches(term, fieldIdx, 10000);
     state.search = { term, field: fieldIdx, hits, at: hits.length ? 0 : -1 };
     ui.searchHits.textContent = hits.length ? T("search.hits", { n: hits.length }) : T("search.noHit");
     if (hits.length) focusHit(0);
   }
 
   /** Shared matcher used by the toolbar search and the cross-field finder. */
-  function findMatches(term, fieldIdx) {
+  function findMatches(term, fieldIdx, limit) {
     const raw = String(term == null ? "" : term);
     if (!raw) return [];
     const cases = !!state.prefs.searchCase;
@@ -1734,7 +1816,10 @@
         let text = String(row.v[c] == null ? "" : row.v[c]);
         if (!cases) text = text.toLowerCase();
         const hit = whole ? text === needle : text.indexOf(needle) >= 0;
-        if (hit) hits.push({ row: i, col: c });
+        if (hit) {
+          hits.push({ row: i, col: c });
+          if (limit && hits.length >= limit) return hits;
+        }
       }
     }
     return hits;
@@ -1890,7 +1975,7 @@
     return { close, body, box };
   }
 
-  function toast(msg, kind) {
+  function toast(msg, kind, duration) {
     const node = el("div", { class: "toast " + (kind || "") });
     node.appendChild(icon(kind === "err" ? "warn" : kind === "warn" ? "warn" : "check"));
     node.appendChild(el("span", { text: msg }));
@@ -1898,7 +1983,7 @@
     setTimeout(() => {
       node.classList.add("leaving");
       setTimeout(() => node.remove(), 220);
-    }, kind === "err" ? 5200 : 2600);
+    }, duration || (kind === "err" ? 5200 : 2600));
   }
 
   function confirmDialog(title, text, okLabel, danger) {
@@ -1915,10 +2000,16 @@
     });
   }
 
+  /** Confirm before replacing the current table when it has unsaved edits. */
+  async function confirmDiscardChanges() {
+    if (!state.dirty) return true;
+    return confirmDialog(T("msg.dirtyTitle"), T("msg.dirtySwitch"), T("common.ok"), true);
+  }
+
   function askFileName(defaultName) {
     return new Promise((resolve) => {
       const input = el("input", { class: "input", value: defaultName, spellcheck: "false" });
-      const m = App.modal({
+      App.modal({
         title: T("dlg.export.filename"),
         body: input,
         actions: [
@@ -1931,8 +2022,8 @@
             },
           },
         ],
+        onClose: () => resolve(null),
       });
-      void m;
     });
   }
 
@@ -1969,7 +2060,7 @@
       if (state.sel.row >= 0 && state.rows[state.sel.row]) {
         state.rows[state.sel.row].del = false;
         state.dirty = true;
-        filterCache.key = "";
+        invalidateView();
         renderAll();
       }
     });
@@ -2007,7 +2098,7 @@
     });
     ui.showDeleted.addEventListener("change", () => {
       state.prefs.showDeleted = ui.showDeleted.checked;
-      filterCache.key = "";
+      invalidateView();
       state.view.page = 0;
       renderGrid();
       renderStatus();
@@ -2016,7 +2107,7 @@
     ui.filterInput.addEventListener("input", debounce(() => {
       state.view.filter = ui.filterInput.value;
       ui.filterClear.hidden = !state.view.filter;
-      filterCache.key = "";
+      invalidateView();
       state.view.page = 0;
       renderGrid();
       renderStatus();
@@ -2025,7 +2116,7 @@
       ui.filterInput.value = "";
       state.view.filter = "";
       ui.filterClear.hidden = true;
-      filterCache.key = "";
+      invalidateView();
       renderGrid();
       renderStatus();
     });
@@ -2200,12 +2291,34 @@
     $("#fileChip").addEventListener("click", async (ev) => {
       if (ev.target.closest("#encodingBtn, #fileCloseBtn")) return;
       if (!state.source) return;
-      if (state.conn && state.source.connectionId) {
+      if (state.conn) {
         const items = connMenuItems();
         if (items.length) {
           openMenu(ev.currentTarget, items);
           return;
         }
+      }
+      const bundle = state.openBundle;
+      if (bundle && bundle.dbfs.length > 1) {
+        const items = bundle.dbfs.map((s) => ({
+          text: baseName(s.name),
+          checked: state.source === s,
+          onClick: async () => {
+            if (state.source === s) return;
+            if (!(await confirmDiscardChanges())) return;
+            loadingBar(true);
+            try {
+              await openDbfSource(s, bundle.memos, bundle.idxs);
+              renderAll();
+              toast(T("msg.opened", { name: baseName(s.name) }), "ok");
+            } catch (err) {
+              toast(T("msg.parseError", { err: err && err.message ? err.message : String(err) }), "err");
+            } finally {
+              loadingBar(false);
+            }
+          },
+        }));
+        openMenu(ev.currentTarget, items);
       }
     });
 
@@ -2272,6 +2385,18 @@
       state.rows = decoded.rows;
       state.dirty = false;
       state.issues = [];
+      if (state.memo.reader && state.memo.buffer) {
+        const memoBuf = state.memo.buffer;
+        const memoKind = state.memo.kind;
+        const reread = DBF.createMemoReader(memoKind, async (o, l) => {
+          const start = Math.max(0, o);
+          const end = Math.min(memoBuf.length, start + l);
+          return memoBuf.subarray(start, end);
+        }, next);
+        await reread.init();
+        state.memo.reader = reread;
+        state.memo.cache = new Map();
+      }
       const total = Math.max(1, Math.ceil(decoded.rows.length / (pageSize() || 1)));
       state.view.page = Math.min(state.view.page, total - 1);
       state.view.widths = autoWidths(header, decoded.rows);
@@ -2279,7 +2404,7 @@
         row: decoded.rows.length ? Math.min(state.sel.row < 0 ? 0 : state.sel.row, decoded.rows.length - 1) : -1,
         col: state.sel.col,
       };
-      filterCache.key = "";
+      invalidateView();
       if (remember) rememberEncoding(state.source.name, isAuto ? "" : next);
       renderAll();
       scheduleValidate();
@@ -2411,6 +2536,10 @@
     state.header = null;
     state.rows = [];
     state.sample = "";
+    state.openBundle = null;
+    state.files = [];
+    state.conn = null;
+    state.detached = false;
     state.manualEncoding = "";
     state.autoEncoding = "";
     state.memo = { reader: null, kind: "", name: "", buffer: null, cache: new Map() };
@@ -2478,8 +2607,9 @@
     }
   }
 
-  async function loadConnTable(name, quiet) {
+  async function loadConnTable(name, quiet, force) {
     if (!state.conn) return;
+    if (!force && !(await confirmDiscardChanges())) return;
     const tables = connTables();
     const wanted = String(name || "").toLowerCase();
     const table = tables.find((t) => String(t.name).toLowerCase() === wanted) || tables[0];
@@ -2496,6 +2626,7 @@
       const enc = forced || chooseEncoding(header0, auto, table.name);
       loadTable(src, buf, header0, enc);
       state.readonly = !info.allowWrite;
+      state.detached = false;
       state.prefs.connTable = Object.assign({}, state.prefs.connTable || {}, { [state.conn.id]: table.name });
       savePrefsDebounced();
       if (header0.hasMemo && table.memo) {
@@ -2511,23 +2642,43 @@
     }
   }
 
-  async function openConnection(ctx) {
+  async function openConnection(ctx, opts) {
     const connectionId = ctx && ctx.connectionId;
     if (!connectionId) return false;
+    const quiet = !!(opts && opts.quiet);
+    const previousConn = state.conn;
+    const viewingThisConnection = !!(state.source && state.source.connectionId === connectionId);
+    const previousKey = previousConn && previousConn.id === connectionId ? JSON.stringify(previousConn.info || {}) : "";
     try {
       loadingBar(true);
+      // Re-read the backend config even for the same connection id: DBX can
+      // replace a saved connection (new file/folder) and reopen its workbench
+      // without issuing a different connection id.
       const info = await Host.backend("dbf/info", { connectionId });
+      const infoKey = JSON.stringify(info || {});
+      if (previousConn && previousConn.id === connectionId && previousKey === infoKey && viewingThisConnection) {
+        state.conn = { id: connectionId, info };
+        state.detached = false;
+        return true;
+      }
+      if (!(await confirmDiscardChanges())) return false;
+      state.openBundle = null;
+      state.files = [];
       state.conn = { id: connectionId, info };
+      state.detached = false;
       const tables = connTables();
       if (!tables.length) throw new Error(T("conn.noTables"));
       const remembered = (state.prefs.connTable || {})[connectionId];
-      const pick = tables.find((t) => t.name === remembered) || tables[0];
-      await loadConnTable(pick.name, true);
-      toast(T("conn.connected", { name: connTitle() }), "ok");
+      const preferred = viewingThisConnection && state.source ? state.source.name : "";
+      const pick = tables.find((t) => t.name === preferred) ||
+        tables.find((t) => t.name === remembered) || tables[0];
+      await loadConnTable(pick.name, true, true);
+      if (!quiet) toast(T("conn.connected", { name: connTitle() }), "ok");
       renderAll();
       return true;
     } catch (err) {
-      state.conn = null;
+      state.conn = previousConn || null;
+      state.detached = !!(previousConn && state.source && !state.source.connectionId);
       renderAll();
       toast(T("conn.failed", { err: err && err.message ? err.message : String(err) }), "err");
       return false;
@@ -2538,7 +2689,9 @@
 
   function connMenuItems() {
     if (!state.conn) return [];
-    const cur = state.source && state.source.connectionId ? state.source.name : "";
+    const cur = state.source && state.source.connectionId
+      ? state.source.name
+      : ((state.prefs.connTable || {})[state.conn.id] || "");
     const items = [{ label: T("conn.tables") + " · " + connTitle() }];
     for (const t of connTables()) {
       const mark = t.name === cur ? " ✓" : "";
@@ -2551,13 +2704,16 @@
 
   async function refreshConnection() {
     if (!state.conn) return;
-    const keep = state.source && state.source.connectionId ? state.source.name : "";
+    if (!(await confirmDiscardChanges())) return;
+    const keep = state.source && state.source.connectionId
+      ? state.source.name
+      : ((state.prefs.connTable || {})[state.conn.id] || "");
     try {
       const info = await Host.backend("dbf/info", { connectionId: state.conn.id });
       state.conn = { id: state.conn.id, info };
       const tables = connTables();
       const pick = tables.find((t) => t.name === keep) || tables[0];
-      if (pick) await loadConnTable(pick.name, true);
+      if (pick) await loadConnTable(pick.name, true, true);
       else renderAll();
       toast(T("conn.refreshed", { n: tables.length }), "ok");
     } catch (err) {
@@ -2575,37 +2731,42 @@
       ctx = null;
     }
     if (ctx && ctx.connectionId) await openConnection(ctx);
+    const handleContext = (next) => {
+      if (!next || !next.connectionId) return;
+      // Same connection id can still mean new external_config after DBX edits
+      // the saved connection; always let openConnection compare the backend info.
+      openConnection(next, { quiet: state.conn && state.conn.id === next.connectionId });
+    };
     if (typeof api.onContext === "function") {
       try {
-        api.onContext((next) => {
-          if (next && next.connectionId && (!state.conn || state.conn.id !== next.connectionId)) {
-            openConnection(next);
-          }
-        });
+        api.onContext(handleContext);
       } catch (e) {
         /* ignore */
       }
+    } else {
+      window.addEventListener("dbx-plugin-context", (ev) => handleContext(ev.detail));
     }
   }
 
   function doPick() {
-    Host.pick(false)
+    Host.pick(true)
       .then((files) => openSources(files))
       .catch((err) => toast(String(err.message || err), "err"));
   }
 
   /** physical pack: drop rows flagged as deleted, then rebuild on save */
   function packTable() {
-    if (!state.header || state.readonly) return;
+    if (!state.header || state.readonly || state.header.hasMemo) return;
     const gone = state.rows.filter((r) => r.del).length;
     if (!gone) {
       toast(T("msg.packNone"), "info");
       return;
     }
     state.rows = state.rows.filter((r) => !r.del);
+    state.header.recordCount = state.rows.length;
     state.dirty = true;
     state.sel = { row: state.rows.length ? 0 : -1, col: Math.min(state.sel.col, state.header.fields.length - 1) };
-    filterCache.key = "";
+    invalidateView();
     if (state.view.page * pageSize() >= state.rows.length) state.view.page = 0;
     renderAll();
     scheduleValidate();
@@ -2613,17 +2774,18 @@
   }
 
   async function zapTable() {
-    if (!state.header || state.readonly) return;
+    if (!state.header || state.readonly || state.header.hasMemo) return;
     const name = state.source ? baseName(state.source.name) : "table.dbf";
     const ok = await confirmDialog(T("table.zap"), T("msg.zapConfirm", { name }), T("table.zap"), true);
     if (!ok) return;
     state.rows = [];
+    state.header.recordCount = 0;
     state.dirty = true;
     state.sel = { row: -1, col: 0 };
     state.search = { term: "", field: -1, hits: [], at: -1 };
     state.view.page = 0;
     state.view.filter = "";
-    filterCache.key = "";
+    invalidateView();
     ui.searchInput.value = "";
     ui.searchHits.textContent = "";
     ui.filterInput.value = "";
@@ -2633,7 +2795,7 @@
   }
 
   function versionDialog() {
-    if (!state.header) return;
+    if (!state.header || state.readonly || state.header.hasMemo) return;
     const choices = [
       { v: 3, name: T("version.3") },
       { v: 4, name: T("version.4") },
@@ -2749,6 +2911,7 @@
 
   async function loadSample(name) {
     try {
+      if (!(await confirmDiscardChanges())) return;
       loadingBar(true);
       let buf = null;
       const pack = g.DBF_SAMPLES && g.DBF_SAMPLES[name];
@@ -2772,8 +2935,12 @@
       const recSample = buf.subarray(header.headerLength, Math.min(buf.length, header.headerLength + header.recordLength * 64));
       const auto = DBF.detectEncoding(header, recSample);
       const pick = pickEncoding(header, auto, name);
+      const hadConnection = !!state.conn;
       loadTable({ name, size: buf.length, path: name, readonly: false }, buf, header, pick.enc, auto.encoding, pick.manual);
       state.sample = name;
+      state.openBundle = null;
+      state.files = [];
+      state.detached = hadConnection;
       state.meta = { title: pack ? pack.title : "", note: pack ? pack.note : "" };
       renderAll();
       toast(T("msg.opened", { name }), "ok");
@@ -2929,7 +3096,11 @@
           return Promise.resolve({ bytes: bytes.subarray(o, end), eof: end >= bytes.length });
         },
       };
+      const hadConnection = !!state.conn;
       loadTable(src, bytes, header, pick.enc, auto.encoding, pick.manual);
+      state.openBundle = null;
+      state.files = [];
+      state.detached = hadConnection;
       state.readonly = !!(opts && opts.readonly);
       renderAll();
       scheduleValidate();
@@ -2963,12 +3134,13 @@
       ldid: DBF.encodingLdid(state.encoding),
     });
     const header = DBF.parseHeader(probe.bytes);
+    header.recordCount = rows.length;
     state.header = header;
     state.rows = rows;
     state.view = { hidden: new Set(), widths: {}, sort: { col: -1, dir: 0 }, filter: "", page: 0 };
     state.sel = { row: rows.length ? Math.min(state.sel.row, rows.length - 1) : -1, col: 0 };
     state.dirty = true;
-    filterCache.key = "";
+    invalidateView();
     fillSearchFields();
     renderAll();
     scheduleValidate();

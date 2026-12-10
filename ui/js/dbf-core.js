@@ -262,8 +262,8 @@
   }
 
   function julianToDate(days) {
-    // VFP DateTime/T: days since 4713-01-01 BC (Julian day number)
-    let j = Math.floor(days) + 1721425 + 1;
+    // VFP DateTime/T stores a standard Julian Day Number (JD 2451545 = 2000-01-01).
+    let j = Math.floor(days);
     let a = j;
     if (j > 2299160) {
       const alpha = Math.floor((j - 1867216.25) / 36524.25);
@@ -303,6 +303,30 @@
 
   function isValidDate(y, m, d) {
     return m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(y, m);
+  }
+
+  /** Julian Day Number for a Gregorian date (JD 2440588 = 1970-01-01). */
+  function dateToJulian(y, m, d) {
+    return Math.floor(Date.UTC(y, m - 1, d) / 86400000) + 2440588;
+  }
+
+  /** Parse "YYYY-MM-DD HH:MM:SS" / "YYYYMMDDHHMMSS" / "YYYY-MM-DD". */
+  function dateTimeToParts(value) {
+    const s = String(value == null ? "" : value).trim();
+    if (!s) return null;
+    let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+    if (!m) m = s.match(/^(\d{4})(\d{2})(\d{2})(?:(\d{2})(\d{2})(\d{2}))?$/);
+    if (!m) return null;
+    const y = +m[1];
+    const mo = +m[2];
+    const d = +m[3];
+    if (!isValidDate(y, mo, d)) return null;
+    return {
+      y, m: mo, d,
+      hh: Math.min(23, +(m[4] || 0)),
+      mm: Math.min(59, +(m[5] || 0)),
+      ss: Math.min(59, +(m[6] || 0)),
+    };
   }
 
   /* --------------------------------------------------------------- header */
@@ -470,6 +494,14 @@
         const v = (hi * 4294967296 + (lo >>> 0)) / 10000;
         return v.toFixed(4);
       }
+      case "binary": {
+        // VFP B / O are 8-byte doubles; G / P are memo pointers and stay raw.
+        if ((field.type === "B" || field.type === "O") && bytes.length === 8) {
+          const n = readDoubleLE(bytes.subarray(0, 8));
+          return isFinite(n) ? String(n) : "";
+        }
+        return decodeBytes(bytes, "windows-1252").replace(/\u0000/g, "").trim();
+      }
       case "memo": {
         const s = decodeBytes(bytes, "windows-1252").replace(/\u0000/g, "").trim();
         return s;
@@ -480,6 +512,11 @@
   }
 
   function memoPointer(field, bytes) {
+    // Visual FoxPro stores a 4-byte little-endian block number; dBase/FoxPro 2.x
+    // memo fields store a right-aligned ASCII block number instead.
+    if (field && field.length === 4 && bytes && bytes.length >= 4) {
+      return u32(bytes, 0);
+    }
     const s = decodeBytes(bytes, "windows-1252").replace(/[^\d]/g, "");
     if (!s) return 0;
     const n = parseInt(s, 10);
@@ -488,9 +525,16 @@
 
   /* ----------------------------------------------------------------- memo */
 
-  function createMemoReader(kind, readRange) {
+  function createMemoReader(kind, readRange, encoding) {
     // readRange(offset, length) -> Promise<Uint8Array>
     let state = null;
+    const enc = normEncoding(encoding || "gbk");
+    const concatBytes = (parts, total) => {
+      const out = new Uint8Array(total);
+      let at = 0;
+      for (const p of parts) { out.set(p, at); at += p.length; }
+      return out;
+    };
     return {
       kind,
       async init() {
@@ -512,28 +556,43 @@
         }
         return state;
       },
-      async read(blockNo) {
-        if (!blockNo) return "";
+      /** Raw memo payload bytes (used by the hex viewer and binary fields). */
+      async readBytes(blockNo) {
+        if (!blockNo) return new Uint8Array(0);
         const st = await this.init();
         const offset = blockNo * st.blockSize;
         if (kind === "fpt") {
           const head = await readRange(offset, 8);
-          if (!head || head.length < 8) return "";
+          if (!head || head.length < 8) return new Uint8Array(0);
           const type = (head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3];
           const len = (head[4] << 24) | (head[5] << 16) | (head[6] << 8) | head[7];
-          if (type !== 1 && type !== 0) return "";
-          if (!len || len > 8 * 1024 * 1024) return "";
+          if (type !== 1 && type !== 0) return new Uint8Array(0);
+          if (!len || len > 8 * 1024 * 1024) return new Uint8Array(0);
           const body = await readRange(offset + 8, len);
-          return decodeBytes(body, "windows-1252");
+          return body || new Uint8Array(0);
         }
-        const chunk = await readRange(offset, Math.min(st.blockSize, 4096));
-        if (!chunk || !chunk.length) return "";
-        let end = chunk.length;
-        for (let i = 0; i + 1 < chunk.length; i += 1) {
-          if (chunk[i] === 0x1a && chunk[i + 1] === 0x1a) { end = i; break; }
+        // dBase .dbt: text can span several fixed-size blocks and ends with 0x1A 0x1A.
+        const parts = [];
+        let total = 0;
+        let at = offset;
+        for (let i = 0; i < 64; i += 1) {
+          const chunk = await readRange(at, st.blockSize);
+          if (!chunk || !chunk.length) break;
+          let end = chunk.length;
+          for (let k = 0; k + 1 < chunk.length; k += 1) {
+            if (chunk[k] === 0x1a && chunk[k + 1] === 0x1a) { end = k; break; }
+          }
+          parts.push(chunk.subarray(0, end));
+          total += end;
+          if (end < chunk.length || total > 8 * 1024 * 1024) break;
+          at += st.blockSize;
         }
-        const body = chunk.subarray(0, end);
-        return decodeBytes(body, "windows-1252").replace(/\u0000/g, "").replace(/\s+$/, "");
+        return concatBytes(parts, total);
+      },
+      async read(blockNo) {
+        const body = await this.readBytes(blockNo);
+        if (!body || !body.length) return "";
+        return decodeBytes(body, enc).replace(/\u0000/g, "").replace(/\s+$/, "");
       },
     };
   }
@@ -561,6 +620,7 @@
    * rows: array of arrays of string|number|null (same order as fields)
    */
   function buildDbf(spec) {
+    const isVfp = spec.version === 0x30 || spec.version === 0x31 || spec.version === 0x32;
     const fields = spec.fields.map((f, i) => {
       const type = (f.type || "C").toUpperCase();
       const info = TYPE_INFO[type] || TYPE_INFO.C;
@@ -568,12 +628,12 @@
       if (!length) length = MIN_BY_SIZE[type] || 10;
       if (type === "D") length = 8;
       if (type === "L") length = 1;
-      if (type === "M") length = 10;
-      if (type === "I" || type === "Y" || type === "T" || type === "B") length = 4;
-      if (type === "T" || type === "Y") length = 8;
+      if (type === "M") length = isVfp ? 4 : 10;
+      if (type === "I") length = 4;
+      if (type === "B" || type === "O" || type === "T" || type === "Y") length = 8;
       return {
         index: i,
-        name: (f.name || "FIELD" + (i + 1)).toUpperCase(),
+        name: String(f.name || "FIELD" + (i + 1)).toUpperCase().slice(0, 10),
         type,
         kind: info.kind,
         length,
@@ -585,6 +645,8 @@
     for (const f of fields) { f.offset = offset; offset += f.length; }
     const recordLength = offset;
     const headerLength = 32 + fields.length * 32 + 1;
+    if (headerLength > 65535) throw new Error("Too many fields for a DBF header (" + fields.length + ")");
+    if (recordLength > 65535) throw new Error("Record length exceeds 65535 bytes (" + recordLength + ")");
     const rows = spec.rows || [];
     const encoding = normEncoding(spec.encoding || "gbk");
     const total = headerLength + rows.length * recordLength + 1;
@@ -598,7 +660,7 @@
     dv.setUint32(4, rows.length, true);
     dv.setUint16(8, headerLength, true);
     dv.setUint16(10, recordLength, true);
-    out[29] = spec.ldid != null ? spec.ldid : 0x4d;
+    out[29] = spec.ldid != null ? spec.ldid : encodingLdid(encoding);
     let p = 32;
     for (const f of fields) {
       out.set(makeDescriptor(f, f.offset), p);
@@ -606,8 +668,9 @@
     }
     out[p] = 0x0d;
     p = headerLength;
-    for (const row of rows) {
-      const deleted = spec.deleted && spec.deleted[rows.indexOf(row)];
+    for (let ri = 0; ri < rows.length; ri += 1) {
+      const row = rows[ri];
+      const deleted = spec.deleted && spec.deleted[ri];
       out[p] = deleted ? 0x2a : 0x20;
       for (let fi = 0; fi < fields.length; fi += 1) {
         const f = fields[fi];
@@ -615,7 +678,9 @@
         const at = p + f.offset;
         out.fill(0x20, at, at + f.length);
         if (cell == null || cell === "") {
-          if (f.type === "D" || f.type === "L") out.fill(0x20, at, at + f.length);
+          if (f.type === "T" || f.type === "Y" || f.type === "B" || f.type === "O" || f.type === "I") {
+            out.fill(0, at, at + f.length);
+          }
           continue;
         }
         const bytes = cellToFieldBytes(f, cell, encoding);
@@ -625,6 +690,28 @@
     }
     out[p] = 0x1a;
     return { bytes: out, header: parseHeader(out), fields, recordLength, headerLength };
+  }
+
+  function setInt64LE(dv, offset, value) {
+    if (typeof BigInt === "function" && typeof dv.setBigInt64 === "function") {
+      dv.setBigInt64(offset, BigInt(Math.round(value)), true);
+      return;
+    }
+    let n = Math.round(value);
+    const neg = n < 0;
+    if (neg) n = -n;
+    for (let i = 0; i < 8; i += 1) {
+      dv.setUint8(offset + i, n % 256);
+      n = Math.floor(n / 256);
+    }
+    if (neg) {
+      let carry = 1;
+      for (let i = 0; i < 8; i += 1) {
+        const v = (dv.getUint8(offset + i) ^ 0xff) + carry;
+        dv.setUint8(offset + i, v & 0xff);
+        carry = v >> 8;
+      }
+    }
   }
 
   function cellToFieldBytes(field, cell, encoding) {
@@ -648,12 +735,32 @@
         : c === "F" || c === "N" || c === "0" || c === "FALSE" ? "F" : " ";
       return encodeText(v, "windows-1252");
     }
-    if (type === "I" || type === "Y" || type === "T") {
+    if (type === "I") {
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setInt32(0, parseInt(cell, 10) || 0, true);
+      return b;
+    }
+    if (type === "Y") {
+      // VFP Currency: signed 64-bit integer scaled by 10000.
       const b = new Uint8Array(8);
       const dv = new DataView(b.buffer);
-      if (type === "I") dv.setInt32(0, parseInt(cell, 10) || 0, true);
-      if (type === "Y") dv.setFloat64(0, Number(cell) || 0, true);
-      if (type === "T") dv.setFloat64(0, Number(cell) || 0, true);
+      setInt64LE(dv, 0, (Number(String(cell).replace(/,/g, "")) || 0) * 10000);
+      return b;
+    }
+    if (type === "T") {
+      // VFP DateTime: int32 Julian day + int32 milliseconds since midnight.
+      const b = new Uint8Array(8);
+      const dv = new DataView(b.buffer);
+      const p = dateTimeToParts(cell);
+      if (p) {
+        dv.setInt32(0, dateToJulian(p.y, p.m, p.d), true);
+        dv.setInt32(4, ((p.hh * 3600) + (p.mm * 60) + p.ss) * 1000, true);
+      }
+      return b;
+    }
+    if (type === "B" || type === "O") {
+      const b = new Uint8Array(8);
+      new DataView(b.buffer).setFloat64(0, Number(String(cell).replace(/,/g, "")) || 0, true);
       return b;
     }
     const s = String(cell);
@@ -672,11 +779,12 @@
   }
 
   function toCsv(table, opts) {
-    const o = Object.assign({ separator: ",", header: true, encoding: "utf-8", bom: false, quoteAll: false, eol: "\r\n" }, opts || {});
+    const o = Object.assign({ separator: ",", header: true, encoding: "utf-8", bom: false, quoteAll: false, eol: "\r\n", includeDeleted: false }, opts || {});
     const cols = o.fields || table.fields.map((_, i) => i);
     const lines = [];
     if (o.header) lines.push(cols.map((i) => csvCell(table.fields[i].name, o.separator, o.quoteAll)).join(o.separator));
     for (const r of o.rows || table.rows) {
+      if (!o.includeDeleted && table.deleted && table.deleted(r)) continue;
       lines.push(cols.map((i) => csvCell(table.value(r, i), o.separator, o.quoteAll)).join(o.separator));
     }
     let text = lines.join(o.eol) + (lines.length ? o.eol : "");
@@ -701,7 +809,7 @@
     const o = Object.assign({ pretty: true, includeDeleted: false }, opts || {});
     const list = [];
     for (const r of o.rows || table.rows) {
-      if (!o.includeDeleted && table.deleted(r)) continue;
+      if (!o.includeDeleted && table.deleted && table.deleted(r)) continue;
       const obj = {};
       for (let i = 0; i < table.fields.length; i += 1) obj[table.fields[i].name] = table.value(r, i);
       list.push(obj);
@@ -713,6 +821,10 @@
     return '"' + String(name).replace(/"/g, '""') + '"';
   }
 
+  function mysqlIdent(name) {
+    return "`" + String(name).replace(/`/g, "``") + "`";
+  }
+
   function toSql(table, opts) {
     const o = Object.assign({ table: "table1", rows: null, includeDeleted: false, dialect: "standard", chunk: 200 }, opts || {});
     const name = o.table.replace(/[^\w$#]/g, "_") || "table1";
@@ -720,8 +832,8 @@
     const out = [];
     out.push(`-- ${table.fields.length} columns, generated by DBF Studio`);
     if (o.dialect === "mysql") {
-      const defs = table.fields.map((f) => `  \`${f.name}\` ${sqlType(f, "mysql")}`).join(",\n");
-      out.push(`CREATE TABLE IF NOT EXISTS \`${name}\` (\n${defs}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`);
+      const defs = table.fields.map((f) => `  ${mysqlIdent(f.name)} ${sqlType(f, "mysql")}`).join(",\n");
+      out.push(`CREATE TABLE IF NOT EXISTS ${mysqlIdent(name)} (\n${defs}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`);
     } else {
       const defs = table.fields.map((f) => `  ${sqlIdent(f.name)} ${sqlType(f, "standard")}`).join(",\n");
       out.push(`CREATE TABLE ${sqlIdent(name)} (\n${defs}\n);`);
@@ -733,10 +845,10 @@
       batch = [];
     };
     for (const r of o.rows || table.rows) {
-      if (!o.includeDeleted && table.deleted(r)) continue;
+      if (!o.includeDeleted && table.deleted && table.deleted(r)) continue;
       const vals = table.fields.map((f, i) => sqlLiteral(f, table.value(r, i)));
       if (o.dialect === "mysql") {
-        batch.push(`INSERT INTO \`${name}\` (${cols.map((c) => "`" + c + "`").join(", ")}) VALUES (${vals.join(", ")});`);
+        batch.push(`INSERT INTO ${mysqlIdent(name)} (${cols.map(mysqlIdent).join(", ")}) VALUES (${vals.join(", ")});`);
       } else {
         batch.push(`INSERT INTO ${sqlIdent(name)} (${cols.map(sqlIdent).join(", ")}) VALUES (${vals.join(", ")});`);
       }
@@ -753,6 +865,7 @@
     if (t === "D") return "DATE";
     if (t === "L") return "BOOLEAN";
     if (t === "I") return "INTEGER";
+    if (t === "B" || t === "O") return "DOUBLE";
     if (t === "Y") return "DECIMAL(19,4)";
     if (t === "T") return "TIMESTAMP";
     if (t === "M") return dialect === "mysql" ? "LONGTEXT" : "TEXT";
@@ -764,7 +877,9 @@
     if (f.type === "N" || f.type === "F") {
       return s.trim() === "" ? "NULL" : s.replace(/,/g, "");
     }
-    if (f.type === "I" || f.type === "Y") return s.trim() === "" ? "NULL" : s;
+    if (f.type === "I" || f.type === "Y" || f.type === "B" || f.type === "O") {
+      return s.trim() === "" ? "NULL" : s;
+    }
     if (f.type === "L") return s === "T" ? "TRUE" : s === "F" ? "FALSE" : "NULL";
     if (f.type === "D") return /^\d{4}-\d{2}-\d{2}$/.test(s) ? `'${s}'` : "NULL";
     return "'" + s.replace(/'/g, "''") + "'";
@@ -775,14 +890,14 @@
   }
 
   function toHtml(table, opts) {
-    const o = Object.assign({ title: "DBF export", rows: null, maxRows: 5000 }, opts || {});
-    const rows = o.rows || table.rows;
+    const o = Object.assign({ title: "DBF export", rows: null, maxRows: 5000, includeDeleted: false }, opts || {});
+    const rows = (o.rows || table.rows).filter((r) => o.includeDeleted || !(table.deleted && table.deleted(r)));
     const head = table.fields.map((f) => `<th>${escapeHtml(f.name)}<span class="t">${f.type}${f.length ? f.length : ""}</span></th>`).join("");
     const body = rows.slice(0, o.maxRows).map((r) => {
       const cls = table.deleted(r) ? ' class="del"' : "";
       const tds = table.fields.map((f, i) => {
         const v = table.value(r, i);
-        const align = f.kind === "number" || f.kind === "integer" || f.kind === "currency" ? ' class="n"' : "";
+        const align = f.kind === "number" || f.kind === "integer" || f.kind === "currency" || f.type === "B" || f.type === "O" ? ' class="n"' : "";
         return `<td${align}>${escapeHtml(v)}</td>`;
       }).join("");
       return `<tr${cls}>${tds}</tr>`;
@@ -801,22 +916,22 @@ tr:nth-child(even) td{background:#fcfcfd}tr.del:nth-child(even) td{background:#f
 
   function toMarkdown(table, opts) {
     const o = Object.assign({ rows: null, maxRows: 2000, includeDeleted: false }, opts || {});
-    const rows = (o.rows || table.rows).slice(0, o.maxRows);
     const esc = (v) => String(v == null ? "" : v).replace(/\|/g, "\\|").replace(/\n/g, " ");
-    const head = "| # | " + table.fields.map((f) => f.name).join(" | ") + " |";
-    const sep = "|--:|" + table.fields.map((f) => (f.kind === "number" ? "--:|" : "---|")).join("");
+    const rows = (o.rows || table.rows).filter((r) => o.includeDeleted || !(table.deleted && table.deleted(r))).slice(0, o.maxRows);
+    const head = "| # | " + table.fields.map((f) => esc(f.name)).join(" | ") + " |";
+    const sep = "|--:|" + table.fields.map((f) => (f.kind === "number" || f.type === "B" || f.type === "O" ? "--:|" : "---|")).join("");
     const body = rows.map((r, i) => "| " + (i + 1) + " | " + table.fields.map((f, ci) => esc(table.value(r, ci))).join(" | ") + " |").join("\n");
     return new TextEncoder().encode([head, sep, body].join("\n") + "\n");
   }
 
   function toSpreadsheetXml(table, opts) {
     // Excel 2003 XML — opens natively in Excel/WPS without any library
-    const o = Object.assign({ title: "Sheet1", rows: null, maxRows: 200000 }, opts || {});
-    const rows = (o.rows || table.rows).slice(0, o.maxRows);
+    const o = Object.assign({ title: "Sheet1", rows: null, maxRows: 200000, includeDeleted: false }, opts || {});
+    const rows = (o.rows || table.rows).filter((r) => o.includeDeleted || !(table.deleted && table.deleted(r))).slice(0, o.maxRows);
     const head = table.fields.map((f) => `<Cell ss:StyleID="h"><Data ss:Type="String">${escapeHtml(f.name)}</Data></Cell>`).join("");
     const body = rows.map((r) => "<Row>" + table.fields.map((f, i) => {
       const v = table.value(r, i);
-      const num = f.kind === "number" || f.kind === "integer" || f.kind === "currency";
+      const num = f.kind === "number" || f.kind === "integer" || f.kind === "currency" || f.type === "B" || f.type === "O";
       const isNum = num && v !== "" && /^-?\d+(\.\d+)?$/.test(v.trim());
       return isNum
         ? `<Cell><Data ss:Type="Number">${v.trim()}</Data></Cell>`
@@ -855,8 +970,8 @@ ${body}
       }
       if (ch === '"') { inQuotes = true; i += 1; continue; }
       if (ch === sep) { row.push(cell); cell = ""; i += 1; continue; }
-      if (ch === "\r") { i += 1; continue; }
-      if (ch === "\n") {
+      if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && text[i + 1] === "\n") i += 1;
         row.push(cell); rows.push(row); row = []; cell = ""; i += 1;
         if (o.limit && rows.length >= o.limit) break;
         continue;
@@ -901,14 +1016,15 @@ ${body}
   /* ----------------------------------------------------------- validation */
 
   function validateTable(table, opts) {
-    const o = Object.assign({ maxIssues: 500, limit: 20000 }, opts || {});
+    const o = Object.assign({ maxIssues: 500, limit: 20000, includeDeleted: false }, opts || {});
     const issues = [];
     let rowsChecked = 0;
     const counts = {};
-    const seen = new Set();
     const rows = o.rows || table.rows;
-    for (const r of rows) {
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+      const r = rows[rowIndex];
       if (rowsChecked >= o.limit || issues.length >= o.maxIssues) break;
+      if (!o.includeDeleted && table.deleted && table.deleted(r)) continue;
       rowsChecked += 1;
       for (let i = 0; i < table.fields.length; i += 1) {
         const f = table.fields[i];
@@ -969,14 +1085,12 @@ ${body}
         }
         if (problem) {
           if (issues.length < o.maxIssues) {
-            issues.push({ row: r, field: f.name, fieldIndex: i, value: t.slice(0, 80), problem, code, limit });
+            issues.push({ row: r, rowIndex, field: f.name, fieldIndex: i, value: t.slice(0, 80), problem, code, limit });
           }
         } else if (o.dupCheck && o.dupCheck.indexOf(f.name) >= 0) {
-          const key = (seen.has(r) ? "" : "") + t;
           if (counts[f.name]) counts[f.name].dups = counts[f.name].dups || new Map();
           const m = counts[f.name].dups;
           m.set(t, (m.get(t) || 0) + 1);
-          void key;
         }
       }
     }
