@@ -9,13 +9,13 @@
 | 项目 | 本项目状态 |
 | --- | --- |
 | `manifest.json` 的 `id` / `name` / `publisher` / `version` / `permissions` | ✅ `com.dbx.dbf` / `DBF Studio` / `qingkong9579` / `0.3.9` / 3 项 |
-| 源码公开可访问，并带版本 Tag | ✅ `https://github.com/qingkong9579/dbx.dbf`，最新已发布 Tag `v0.3.6`（发布 0.3.9 前需先补齐 `v0.3.7`、`v0.3.8` 与 `v0.3.9`），Release 附 5 个平台候选包与 `release-candidates.json` |
+| 源码公开可访问，并带版本 Tag | ✅ `https://github.com/qingkong9579/dbx.dbf`，最新已发布 Tag `v0.3.9`（[Release](https://github.com/qingkong9579/dbx.dbf/releases/tag/v0.3.9) 附 5 个平台候选包与 `release-candidates.json`） |
 | 每个平台各一个**未签名** `.dbxp` + 同名 `.artifact.json` | ✅ 最近一次 Release 已附 5 个平台包（windows-x64 / linux-x64 / linux-arm64 / darwin-x64 / darwin-arm64） |
 | `release-candidates.json` | ✅ 由可复用工作流自动生成并上传到 Release |
 | `.dbx-store.json`（商店文案：名称/简介/标签/许可证/主页） | ✅ 已提供，仅首次登记或改文案时才需要 |
 | 许可证 | ✅ MIT（`LICENSE`，可按需替换） |
 | 不提交二进制与私钥 | ✅ `.gitignore` 已忽略 `dist/`、`.dbx-dev/`、`backend/bin/` |
-| 商店候选 PR | ✅ [`t8y2/dbx-store#341`](https://github.com/t8y2/dbx-store/pull/341)（当前版本 0.3.9，CI 在签名前保持红色属预期）；提交 0.3.9 时把同一分支的 `candidates/com.dbx.dbf.json` 更新为新版本即可 |
+| 商店候选 PR | ✅ [`t8y2/dbx-store#687`](https://github.com/t8y2/dbx-store/pull/687)（0.3.9 候选，CI 在签名前保持红色属预期：`open candidate(s) awaiting DBX Store signing`）；后续版本沿用同一流程，提交新的 `candidates/com.dbx.dbf.json` |
 
 > 仓库根目录就是插件目录本身（`manifest.json`、`ui/`、`backend/`、`tools/`、`docs/`）。
 > 不要发布规范 PDF 原文、`DBFPlus.exe`、分析脚本输出或本机截图；示例表都是 `tools/gen-samples.py` 生成的虚构数据。
@@ -52,6 +52,7 @@
   `{仓库, publisher, autoUpdate:true}` 后，同步 Workflow 会读取最新 Release 的
   `release-candidates.json`，自动创建/更新 `candidates/com.dbx.dbf.json` 候选 PR。
   作者无需每版手工建 Issue/PR，也不需要商店签名 Secret。
+  > 本项目目前**尚未**出现在 `automation/plugin-sources.json` 中，因此每版仍需手动提交候选 PR（0.3.9 对应 [#687](https://github.com/t8y2/dbx-store/pull/687)）。如希望自动更新，可向该文件追加本仓库条目。
 - **手动首登**：Fork `dbx-store`，向 `main` 提一个 PR，包含
   `publishers/qingkong9579.json`（发布者首次登记）与 `candidates/com.dbx.dbf.json`。
   candidate 结构：
