@@ -119,6 +119,7 @@
     { id: "cp950", label: "繁體中文 Big5 (950)", ldid: 0x78 },
     { id: "cp932", label: "日本語 Shift-JIS (932)", ldid: 0x7b },
     { id: "cp949", label: "한국어 (949)", ldid: 0x79 },
+    { id: "cp874", label: "ไทย Thai CP874 / TIS-620", ldid: 0x7c },
     { id: "windows-1252", label: "Western ANSI (1252)", ldid: 0x03 },
     { id: "cp437", label: "US MS-DOS (437)", ldid: 0x01 },
     { id: "cp866", label: "Русский (866)", ldid: 0x26 },
@@ -142,6 +143,9 @@
     "latin1": "windows-1252",
     "iso-8859-1": "windows-1252",
     "ascii": "windows-1252",
+    "windows-874": "cp874",
+    "tis-620": "cp874",
+    "iso-8859-11": "cp874",
   };
 
   function normEncoding(enc) {
@@ -156,7 +160,7 @@
     if (!decoderCache.has(name)) {
       let d = null;
       try {
-        d = new TextDecoder(name);
+        d = new TextDecoder(name === "cp874" ? "tis-620" : name);
       } catch (_) {
         d = new TextDecoder("utf-8");
       }
@@ -173,6 +177,19 @@
   /* ------------------------------------------------------------- encoding */
 
   let gbkReverse = null;
+  let cp874Reverse = null;
+
+  function cp874Table() {
+    if (!cp874Reverse) {
+      cp874Reverse = new Map();
+      const thaiDecoder = new TextDecoder("tis-620");
+      for (let b = 0; b < 256; b += 1) {
+        const text = thaiDecoder.decode(new Uint8Array([b]));
+        if (text.length === 1 && text !== "\ufffd") cp874Reverse.set(text.charCodeAt(0), [b]);
+      }
+    }
+    return cp874Reverse;
+  }
 
   function gbkTable() {
     const src = (typeof globalThis !== "undefined" && (globalThis.__DBF_GBK_B64__ || null)) || null;
@@ -235,6 +252,15 @@
       }
       return Uint8Array.from(out);
     }
+    if (name === "cp874") {
+      const table = cp874Table();
+      const out = [];
+      for (const ch of s) {
+        const hit = table.get(ch.codePointAt(0));
+        out.push(hit ? hit[0] : 0x3f);
+      }
+      return Uint8Array.from(out);
+    }
     // unsupported encoder: keep what survives as UTF-8 bytes is wrong for the
     // target charset, so degrade to '?' per non-ASCII char (data stays readable
     // in ASCII and the UI warns before saving).
@@ -248,7 +274,7 @@
 
   function canEncode(enc) {
     const name = normEncoding(enc);
-    if (name === "utf-8" || name === "windows-1252") return true;
+    if (name === "utf-8" || name === "windows-1252" || name === "cp874") return true;
     if (name === "gbk") return !!gbkTable();
     return false;
   }
@@ -797,7 +823,7 @@
       }
       return buf;
     }
-    const body = encodeText(text, o.encoding === "gbk" ? "gbk" : "utf-8");
+    const body = encodeText(text, o.encoding);
     if (!o.bom || o.encoding !== "utf-8") return body;
     const withBom = new Uint8Array(body.length + 3);
     withBom.set([0xef, 0xbb, 0xbf], 0);

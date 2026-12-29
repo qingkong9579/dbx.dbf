@@ -332,7 +332,7 @@
               format: formatSelect.value,
               rows,
               includeDeleted: delCheck.checked,
-              encoding: encSelect.value === "gbk" ? "gbk" : encSelect.value === "utf-16le" ? "utf-16le" : "utf-8",
+              encoding: DBF.normEncoding(encSelect.value),
               delimiter: delimSelect.value === "\\t" ? "\t" : delimSelect.value,
               bom: bomCheck.checked,
               filename: nameInput.value.trim() || base + ".csv",

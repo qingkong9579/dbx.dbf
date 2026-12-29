@@ -21,6 +21,16 @@ test("GBK encode/decode roundtrip", () => {
   assert.equal(DBF.canEncode("cp950"), false);
 });
 
+test("CP874/TIS-620 encode/decode roundtrip", () => {
+  assert.deepEqual(Array.from(DBF.encodeText("กข€", "cp874")), [0xa1, 0xa2, 0x80]);
+  assert.equal(DBF.decodeBytes(Uint8Array.from([0xa1, 0xa2, 0x80]), "cp874"), "กข€");
+  assert.equal(DBF.decodeBytes(Uint8Array.from([0xa1]), "tis-620"), "ก");
+  assert.equal(DBF.normEncoding("windows-874"), "cp874");
+  assert.equal(DBF.normEncoding("tis-620"), "cp874");
+  assert.equal(DBF.canEncode("cp874"), true);
+  assert.equal(DBF.encodingLdid("tis-620"), 0x7c);
+});
+
 test("buildDbf roundtrips character, numeric, date and logical fields", () => {
   const fields = [
     { name: "NAME", type: "C", length: 10 },
