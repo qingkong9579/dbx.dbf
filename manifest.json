@@ -114,6 +114,7 @@
             { "label": "Big5（繁体中文）", "value": "cp950" },
             { "label": "Shift-JIS（日文）", "value": "cp932" },
             { "label": "EUC-KR（韩文）", "value": "cp949" },
+            { "label": "Thai CP874 / TIS-620（泰文）", "value": "cp874" },
             { "label": "Windows-1252", "value": "windows-1252" },
             { "label": "CP437", "value": "cp437" },
             { "label": "CP866（俄文）", "value": "cp866" }
